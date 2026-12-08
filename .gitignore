@@ -1,0 +1,27 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+out/
+
+# IDE & Editor user configs
+CMakeLists.txt.user*
+.vscode/
+.idea/
+.cache/
+compile_commands.json
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+
+# Runtime local preferences & temporary test outputs
+ui_config.cfg
+*.tmp.wav
+*.tmp.mid
+*.tmp.json
+
+# Personal course materials & local scratch notes (kept locally, not pushed)
+homework_requirements/
+default/
+*.pdf

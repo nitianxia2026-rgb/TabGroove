@@ -1,0 +1,25 @@
+{
+  "title": "Demo 1 - Power Chord Rock Riff",
+  "bpm": 120,
+  "beatsPerBar": 4,
+  "measureCount": 4,
+  "tracks": [
+    {
+      "name": "Overdrive Guitar",
+      "kind": "ElectricGuitar",
+      "volume": 0.85,
+      "overdrive": true
+    },
+    {
+      "name": "Rock Bass",
+      "kind": "ElectricBass",
+      "volume": 0.8,
+      "lowPass": true
+    },
+    {
+      "name": "Studio Drum Kit",
+      "kind": "DrumKit",
+      "volume": 0.9
+    }
+  ]
+}

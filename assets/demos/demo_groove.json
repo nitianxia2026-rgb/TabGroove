@@ -1,0 +1,19 @@
+{
+  "title": "Demo 2 - Clean Acoustic & Jazz-Funk Groove",
+  "bpm": 98,
+  "beatsPerBar": 4,
+  "measureCount": 4,
+  "tracks": [
+    {
+      "name": "Acoustic Guitar",
+      "kind": "AcousticGuitar",
+      "volume": 0.85,
+      "delay": true
+    },
+    {
+      "name": "Jazz-Funk Drums",
+      "kind": "DrumKit",
+      "volume": 0.9
+    }
+  ]
+}
