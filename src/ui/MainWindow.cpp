@@ -17,6 +17,10 @@
 #include <QVBoxLayout>
 #include <algorithm>
 
+#include<QAction>
+#include<QFileInfo>
+#include<QMenu>
+
 namespace tabgroove {
 
 MainWindow::MainWindow(TabGrooveFacade& facade, QWidget* parent)
@@ -33,6 +37,9 @@ MainWindow::MainWindow(TabGrooveFacade& facade, QWidget* parent)
     auto* topBar = new QHBoxLayout();
     auto* newBtn = new QPushButton(QStringLiteral("新建"), this);
     auto* openBtn = new QPushButton(QStringLiteral("打开 .json"), this);
+    auto* recentBtn =new QPushButton(QStringLiteral("最近打开"),this);//造一个按钮
+    recentMenu_= new QMenu(recentBtn);//造下拉菜单，归按钮管
+    recentBtn->setMenu(recentMenu_);//把菜单挂到按钮上面
     auto* saveBtn = new QPushButton(QStringLiteral("保存 .json"), this);
     auto* demoBox = new QComboBox(this);
     demoBox->addItem(QStringLiteral("Demo 1: Rock Riff"));
@@ -55,13 +62,13 @@ MainWindow::MainWindow(TabGrooveFacade& facade, QWidget* parent)
 
     metronomeBtn_ = new QPushButton(QStringLiteral("节拍器: 关"), this);
     metronomeBtn_->setCheckable(true);
-
     auto* addBarBtn = new QPushButton(QStringLiteral("+ 小节"), this);
      delBarBtn_= new QPushButton(QStringLiteral("- 小节"), this);
     positionLabel_ = new QLabel(QStringLiteral("Bar 01 : Slot 01"), this);
 
     topBar->addWidget(newBtn);
     topBar->addWidget(openBtn);
+    topBar->addWidget(recentBtn);
     topBar->addWidget(saveBtn);
     topBar->addWidget(demoBox);
     topBar->addWidget(wavBtn);
@@ -130,10 +137,8 @@ MainWindow::MainWindow(TabGrooveFacade& facade, QWidget* parent)
         const QString p = QFileDialog::getOpenFileName(this, QStringLiteral("打开工程"), QString(),
                                                        QStringLiteral("JSON Project (*.json)"));
         if (p.isEmpty()) return;
-        const std::string utf8 = p.toUtf8().toStdString();
-        Result r = facade_.loadProjectJson(utf8);
-        if (!r.ok) QMessageBox::warning(this, QStringLiteral("打开失败"), QString::fromUtf8(r.message.c_str()));
-        else prefs_.addRecentFile(utf8);
+        openProjectPath(p);
+
     });
     connect(saveBtn, &QPushButton::clicked, this, [this]() {
         const QString p = QFileDialog::getSaveFileName(this, QStringLiteral("保存工程"), QStringLiteral("song.json"),
@@ -142,7 +147,10 @@ MainWindow::MainWindow(TabGrooveFacade& facade, QWidget* parent)
         const std::string utf8 = p.toUtf8().toStdString();
         Result r = facade_.saveProjectJson(utf8);
         if (!r.ok) QMessageBox::warning(this, QStringLiteral("保存失败"), QString::fromUtf8(r.message.c_str()));
-        else prefs_.addRecentFile(utf8);
+        else {
+            prefs_.addRecentFile(utf8); // 记进 ui_config.cfg
+            refreshRecentMenu();        // 顺手刷新顶部“最近打开”菜单
+        }
     });
     connect(wavBtn, &QPushButton::clicked, this, [this]() {
         const QString p = QFileDialog::getSaveFileName(this, QStringLiteral("导出 WAV"), QStringLiteral("export.wav"),
@@ -207,6 +215,7 @@ MainWindow::MainWindow(TabGrooveFacade& facade, QWidget* parent)
     new QShortcut(QKeySequence::Redo, this, [this]() { facade_.redo(); });
 
     facade_.setOnSongChanged([this]() { rebuildUiFromSnapshot(); });
+    refreshRecentMenu();
     rebuildUiFromSnapshot();
 
     // 30ms 主线程定时器轮询播放头状态（零跨线程回调风险）
@@ -303,5 +312,39 @@ void MainWindow::onPlayheadTick() {
         }
     }
 }
+void MainWindow::openProjectPath(const QString& filePath) {
+    // 铁律：Qt 字符串转 UTF-8 传给引擎，兼容 Windows 中文路径
+    const std::string utf8 = filePath.toUtf8().toStdString();
+    Result r = facade_.loadProjectJson(utf8);
+    if (!r.ok) {
+        QMessageBox::warning(this, QStringLiteral("打开失败"),
+                             QString::fromUtf8(r.message.c_str()));
+    } else {
+        prefs_.addRecentFile(utf8); // 写入本地 ui_config.cfg
+        refreshRecentMenu();        // 刷新菜单显示
+    }
+}
 
+void MainWindow::refreshRecentMenu() {
+    recentMenu_->clear(); // 先清空旧选项，防重复
+    const auto& files = prefs_.recentFiles(); // 取出历史路径列表
+
+    if (files.empty()) {
+        QAction* emptyAct = recentMenu_->addAction(QStringLiteral("（暂无最近打开记录）"));
+        emptyAct->setEnabled(false); // 没记录时显示灰色不可点
+        return;
+    }
+
+    for (const std::string& utf8Path : files) {
+        QString qpath = QString::fromUtf8(utf8Path.c_str()); // 转回 Qt 字符串
+        QFileInfo info(qpath);                               // 提取文件名
+        QAction* act = recentMenu_->addAction(info.fileName()); // 菜单加一行
+        act->setToolTip(qpath);                              // 鼠标放上去显示完整路径
+
+        // 点击这一行菜单时，调用 openProjectPath 打开它
+        connect(act, &QAction::triggered, this, [this, qpath]() {
+            openProjectPath(qpath);
+        });
+    }
+}
 } // namespace tabgroove
