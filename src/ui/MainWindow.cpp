@@ -49,8 +49,15 @@ MainWindow::MainWindow(TabGrooveFacade& facade, QWidget* parent)
     bpmSpin_->setRange(40, 240);
     bpmSpin_->setPrefix(QStringLiteral("BPM "));
 
+    timeSigBox_ = new QComboBox(this);
+    timeSigBox_->addItem(QStringLiteral("4/4 拍"), 4);
+    timeSigBox_->addItem(QStringLiteral("3/4 拍"), 3);
+
+    metronomeBtn_ = new QPushButton(QStringLiteral("节拍器: 关"), this);
+    metronomeBtn_->setCheckable(true);
+
     auto* addBarBtn = new QPushButton(QStringLiteral("+ 小节"), this);
-    auto* delBarBtn = new QPushButton(QStringLiteral("- 小节"), this);
+     delBarBtn_= new QPushButton(QStringLiteral("- 小节"), this);
     positionLabel_ = new QLabel(QStringLiteral("Bar 01 : Slot 01"), this);
 
     topBar->addWidget(newBtn);
@@ -66,8 +73,12 @@ MainWindow::MainWindow(TabGrooveFacade& facade, QWidget* parent)
     topBar->addWidget(playBtn_);
     topBar->addWidget(stopBtn);
     topBar->addWidget(bpmSpin_);
+
+    topBar->addWidget(timeSigBox_);
+    topBar->addWidget(metronomeBtn_);
+
     topBar->addWidget(addBarBtn);
-    topBar->addWidget(delBarBtn);
+    topBar->addWidget(delBarBtn_);
     topBar->addStretch();
     topBar->addWidget(positionLabel_);
     rootVBox->addLayout(topBar);
@@ -102,6 +113,7 @@ MainWindow::MainWindow(TabGrooveFacade& facade, QWidget* parent)
     canvasScroll_->setWidgetResizable(true);
     tabCanvas_ = new TabCanvasWidget(facade_, stringToolBar_, this);
     drumCanvas_ = new DrumStaffCanvasWidget(facade_, drumToolBar_, this);
+    drumCanvas_->hide();
     canvasScroll_->setWidget(tabCanvas_);
     rightVBox->addWidget(canvasScroll_, 1);
 
@@ -150,7 +162,7 @@ MainWindow::MainWindow(TabGrooveFacade& facade, QWidget* parent)
     connect(undoBtn_, &QPushButton::clicked, this, [this]() { facade_.undo(); });
     connect(redoBtn_, &QPushButton::clicked, this, [this]() { facade_.redo(); });
     connect(addBarBtn, &QPushButton::clicked, this, [this]() { facade_.addMeasure(); });
-    connect(delBarBtn, &QPushButton::clicked, this, [this]() { facade_.removeLastMeasure(); });
+    connect(delBarBtn_, &QPushButton::clicked, this, [this]() { facade_.removeLastMeasure(); });
 
     connect(playBtn_, &QPushButton::clicked, this, [this]() {
         if (facade_.getPlayhead().isPlaying) facade_.pause();
@@ -160,6 +172,16 @@ MainWindow::MainWindow(TabGrooveFacade& facade, QWidget* parent)
     connect(bpmSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
         facade_.setBpm(v);
     });
+
+    connect(timeSigBox_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        int beats = timeSigBox_->itemData(idx).toInt();
+        facade_.setTimeSignature(beats);
+    });
+    connect(metronomeBtn_, &QPushButton::toggled, this, [this](bool on) {
+        metronomeBtn_->setText(on ? QStringLiteral("节拍器: 开") : QStringLiteral("节拍器: 关"));
+        facade_.setMetronomeEnabled(on);
+    });//衔接上信号器
+
 
     connect(addGtrBtn, &QPushButton::clicked, this, [this]() {
         selectedTrackIdx_ = facade_.addTrack(InstrumentKind::ElectricGuitar, "过载电吉他");
@@ -205,6 +227,17 @@ void MainWindow::rebuildUiFromSnapshot() {
 
     undoBtn_->setEnabled(facade_.canUndo());
     redoBtn_->setEnabled(facade_.canRedo());
+    timeSigBox_->blockSignals(true);
+    timeSigBox_->setCurrentIndex(snap->beatsPerBar == 3 ? 1 : 0);
+    timeSigBox_->blockSignals(false);
+
+    metronomeBtn_->blockSignals(true);
+    metronomeBtn_->setChecked(snap->metronomeEnabled);
+    metronomeBtn_->setText(snap->metronomeEnabled ? QStringLiteral("节拍器: 开")
+                                                  : QStringLiteral("节拍器: 关"));
+    metronomeBtn_->blockSignals(false);
+
+    delBarBtn_->setEnabled(snap->measureCount > 1); // 只剩 1 小节时按钮变灰防误删
 
     selectedTrackIdx_ = std::clamp(selectedTrackIdx_, 0, std::max(0, static_cast<int>(snap->tracks.size()) - 1));
 
@@ -232,7 +265,10 @@ void MainWindow::onSelectedTrackChanged(int row) {
     if (track.kind == InstrumentKind::DrumKit) {
         toolBarStack_->setCurrentWidget(drumToolBar_);
         if (canvasScroll_->widget() != drumCanvas_) {
-            canvasScroll_->takeWidget();
+            QWidget* prev = canvasScroll_->takeWidget();
+            if (prev != nullptr) {
+                prev->hide();
+            }
             drumCanvas_->setParent(canvasScroll_);
             canvasScroll_->setWidget(drumCanvas_);
         }
@@ -241,7 +277,10 @@ void MainWindow::onSelectedTrackChanged(int row) {
     } else {
         toolBarStack_->setCurrentWidget(stringToolBar_);
         if (canvasScroll_->widget() != tabCanvas_) {
-            canvasScroll_->takeWidget();
+            QWidget* prev = canvasScroll_->takeWidget();
+            if (prev != nullptr) {
+                prev->hide();
+            }
             tabCanvas_->setParent(canvasScroll_);
             canvasScroll_->setWidget(tabCanvas_);
         }

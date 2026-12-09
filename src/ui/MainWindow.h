@@ -3,7 +3,7 @@
 #include "ui/UiPreferences.h"
 
 #include <QMainWindow>
-
+class QComboBox;
 class QLabel;
 class QListWidget;
 class QPushButton;
@@ -37,6 +37,9 @@ private:
     QPushButton* redoBtn_ = nullptr;
     QPushButton* playBtn_ = nullptr;
     QSpinBox* bpmSpin_ = nullptr;
+    QComboBox* timeSigBox_ = nullptr;
+    QPushButton* metronomeBtn_ = nullptr;
+    QPushButton* delBarBtn_ = nullptr;
     QLabel* positionLabel_ = nullptr;
 
     QListWidget* trackList_ = nullptr;
