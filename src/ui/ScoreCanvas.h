@@ -3,6 +3,8 @@
 #include <QWidget>
 #include <memory>
 
+class QTimer;
+
 namespace tabgroove {
 
 class StringToolBarWidget;
@@ -50,9 +52,15 @@ protected:
     void keyPressEvent(QKeyEvent* event) override;
 
 private:
+    void resetFretCombo();
+
     StringToolBarWidget* toolBar_ = nullptr;
     int cursorString_ = 0;
-    // TODO(刘翔宇): 增加 400ms QTimer 支持 10~24 双位数品位连续键盘输入
+    QTimer* fretComboTimer_ = nullptr; // 400ms 单次计时器：判定 10~24 双位数品位连输
+    int pendingFretDigit_ = -1;        // 上一次敲下的个位数字(-1 表示无待合并输入)
+    int pendingMeasure_ = -1;
+    int pendingSlot_ = -1;
+    int pendingString_ = -1;
 };
 
 // 正统 5 线爵士鼓打击乐谱画布

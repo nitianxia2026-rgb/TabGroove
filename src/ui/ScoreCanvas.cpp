@@ -4,6 +4,7 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QTimer>
 #include <algorithm>
 #include <cmath>
 
@@ -63,9 +64,23 @@ void ScoreCanvasWidget::paintEvent(QPaintEvent* /*event*/) {
 // TabCanvasWidget: 吉他 6 线 / 贝斯 4 线 TAB 画布
 // ============================================================================
 TabCanvasWidget::TabCanvasWidget(TabGrooveFacade& facade, StringToolBarWidget* toolBar, QWidget* parent)
-    : ScoreCanvasWidget(facade, parent), toolBar_(toolBar) {}
+    : ScoreCanvasWidget(facade, parent), toolBar_(toolBar) {
+    fretComboTimer_ = new QTimer(this);
+    fretComboTimer_->setSingleShot(true); // 单次计时器：400ms 到期响一次即停
+    fretComboTimer_->setInterval(400);
+    connect(fretComboTimer_, &QTimer::timeout, this, [this]() { resetFretCombo(); });
+}
+
+void TabCanvasWidget::resetFretCombo() {
+    if (fretComboTimer_) fretComboTimer_->stop();
+    pendingFretDigit_ = -1;
+    pendingMeasure_ = -1;
+    pendingSlot_ = -1;
+    pendingString_ = -1;
+}
 
 void TabCanvasWidget::deleteSelectedNote() {
+    resetFretCombo();
     facade_.clearStringNote(trackIdx_, cursorMeasure_, cursorSlot_, cursorString_);
 }
 
@@ -170,6 +185,7 @@ void TabCanvasWidget::mousePressEvent(QMouseEvent* event) {
     cursorMeasure_ = globalSlot / snap->slotsPerBar;
     cursorSlot_ = globalSlot % snap->slotsPerBar;
     cursorString_ = sIdx;
+    resetFretCombo();
     update();
 }
 
@@ -181,8 +197,29 @@ void TabCanvasWidget::keyPressEvent(QKeyEvent* event) {
 
     const int key = event->key();
     if (key >= Qt::Key_0 && key <= Qt::Key_9) {
-        // Day 1 基础个位数输入示例；TODO(刘翔宇): 完善 400ms 双位数品位(10~24)连输状态机
-        const int fret = key - Qt::Key_0;
+        // 400ms 双位数品位(10~24)连输状态机
+        const int digit = key - Qt::Key_0;
+        int fret = digit;
+        const bool sameCell = (pendingMeasure_ == cursorMeasure_ &&
+                               pendingSlot_ == cursorSlot_ &&
+                               pendingString_ == cursorString_);
+        if (fretComboTimer_->isActive() && pendingFretDigit_ >= 0 && sameCell) {
+            const int combined = pendingFretDigit_ * 10 + digit;
+            if (combined <= 24) {
+                fret = combined;
+                resetFretCombo(); // 合并成两位数后结束本轮连输
+            } else {
+                // 组合值超过 24 品：覆盖为新个位数并重新计时
+                pendingFretDigit_ = digit;
+                fretComboTimer_->start();
+            }
+        } else {
+            pendingFretDigit_ = digit;
+            pendingMeasure_ = cursorMeasure_;
+            pendingSlot_ = cursorSlot_;
+            pendingString_ = cursorString_;
+            fretComboTimer_->start();
+        }
         const int dur = toolBar_ ? toolBar_->selectedDurationSteps() : 4;
         const Articulation art = toolBar_ ? toolBar_->selectedArticulation() : Articulation::Normal;
         facade_.setStringNote(trackIdx_, cursorMeasure_, cursorSlot_, cursorString_, fret, dur, art);
@@ -194,18 +231,22 @@ void TabCanvasWidget::keyPressEvent(QKeyEvent* event) {
         return;
     }
     if (key == Qt::Key_Up) {
+        resetFretCombo();
         cursorString_ = std::max(0, cursorString_ - 1);
         update();
     } else if (key == Qt::Key_Down) {
+        resetFretCombo();
         cursorString_ = std::min(track.stringCount - 1, cursorString_ + 1);
         update();
     } else if (key == Qt::Key_Left) {
+        resetFretCombo();
         int g = cursorMeasure_ * snap->slotsPerBar + cursorSlot_;
         g = std::max(0, g - 1);
         cursorMeasure_ = g / snap->slotsPerBar;
         cursorSlot_ = g % snap->slotsPerBar;
         update();
     } else if (key == Qt::Key_Right) {
+        resetFretCombo();
         int g = cursorMeasure_ * snap->slotsPerBar + cursorSlot_;
         g = std::min(snap->measureCount * snap->slotsPerBar - 1, g + 1);
         cursorMeasure_ = g / snap->slotsPerBar;
@@ -265,6 +306,14 @@ void DrumStaffCanvasWidget::paintScore(QPainter& painter, const SongSnapshot& so
         }
     }
 
+    // 高亮当前选中列（便于定位当前编辑小节与槽位）
+    const int curGlobalSlot = cursorMeasure_ * song.slotsPerBar + cursorSlot_;
+    if (curGlobalSlot >= 0 && curGlobalSlot < totalSlots) {
+        const int curX = kLeftMargin + curGlobalSlot * kSlotWidth;
+        painter.fillRect(curX, kTopMargin - 8, kSlotWidth, botLineY - kTopMargin + 16,
+                         QColor(30, 120, 230, 26));
+    }
+
     // 绘制鼓点符头（鼓类 ●，镲片 × / 开镲 ⊗）与简易同列符干
     for (int m = 0; m < static_cast<int>(track.drumMeasures.size()); ++m) {
         const auto& meas = track.drumMeasures[static_cast<size_t>(m)];
@@ -306,6 +355,10 @@ void DrumStaffCanvasWidget::paintScore(QPainter& painter, const SongSnapshot& so
 
                 if (h.velocity == VelocityLevel::Accent) {
                     painter.drawText(cx - 4, cy - 9, QStringLiteral(">"));
+                } else if (h.velocity == VelocityLevel::Ghost) {
+                    painter.setPen(QColor(95, 95, 95));
+                    painter.drawText(cx - 12, cy + 4, QStringLiteral("("));
+                    painter.drawText(cx + 8,  cy + 4, QStringLiteral(")"));
                 }
             }
             if (maxY > minY) {
