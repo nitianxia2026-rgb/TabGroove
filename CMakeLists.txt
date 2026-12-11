@@ -69,6 +69,8 @@ if(TABGROOVE_BUILD_GUI)
     find_package(Qt6 COMPONENTS Widgets REQUIRED)
 
     set(TABGROOVE_UI_SOURCES
+        src/ui/TrackSidebar.h
+        src/ui/TrackSidebar.cpp
         src/app/main.cpp
         src/ui/MainWindow.h
         src/ui/MainWindow.cpp

@@ -6,6 +6,7 @@ namespace tabgroove {
 
 class TabGrooveFacade;
 
+
 // 轨道专属编辑工具栏抽象基类（多态体系 1）
 class TrackToolBarWidget : public QWidget {
     Q_OBJECT
@@ -13,8 +14,9 @@ public:
     explicit TrackToolBarWidget(QWidget* parent = nullptr);
     ~TrackToolBarWidget() override = default;
 
-    virtual void resetToolState() = 0;
+    virtual void resetToolState() = 0;//纯虚函数，多态
 };
+
 
 // 弦乐（6弦吉他 / 4弦贝斯）工具栏：时值选择 + 演奏技巧选择
 class StringToolBarWidget : public TrackToolBarWidget {
@@ -22,7 +24,8 @@ class StringToolBarWidget : public TrackToolBarWidget {
 public:
     explicit StringToolBarWidget(QWidget* parent = nullptr);
 
-    void resetToolState() override;
+    void resetToolState() override;//多态继承基类TrackTool的方法要重写
+
     int selectedDurationSteps() const { return durationSteps_; }
     Articulation selectedArticulation() const { return articulation_; }
 
@@ -40,7 +43,7 @@ class DrumToolBarWidget : public TrackToolBarWidget {
 public:
     explicit DrumToolBarWidget(QWidget* parent = nullptr);
 
-    void resetToolState() override;
+    void resetToolState() override;//多态重写
     VelocityLevel selectedVelocity() const { return velocity_; }
     bool isOpenHiHatMode() const { return openHiHatMode_; }
 

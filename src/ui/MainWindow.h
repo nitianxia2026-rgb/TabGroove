@@ -14,7 +14,7 @@ class QStackedWidget;//叠放着好几个工具栏
 class QTimer;//定时器
 
 namespace tabgroove {
-
+class TrackSidebar;
 class StringToolBarWidget;
 class DrumToolBarWidget;
 class TabCanvasWidget;
@@ -46,7 +46,7 @@ private:
     QLabel* positionLabel_ = nullptr;//位置标签
     QMenu* recentMenu_=nullptr;//指向最近打开的下拉菜单
 
-    QListWidget* trackList_ = nullptr;//轨道列表
+    TrackSidebar* trackSidebar_ = nullptr;//轨道列表
     QStackedWidget* toolBarStack_ = nullptr;//工具栏
     StringToolBarWidget* stringToolBar_ = nullptr;//弦乐工具栏
     DrumToolBarWidget* drumToolBar_ = nullptr;//鼓工具栏

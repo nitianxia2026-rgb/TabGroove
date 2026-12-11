@@ -1,3 +1,4 @@
+#include "ui/TrackSidebar.h"
 #include "ui/MainWindow.h"
 #include "ui/ScoreCanvas.h"
 #include "ui/TrackToolBar.h"
@@ -93,20 +94,8 @@ MainWindow::MainWindow(TabGrooveFacade& facade, QWidget* parent)
     // 2. 下部左右分区：左侧轨道栏 + 右侧(多态工具栏 + 单轨横向滚动乐谱画布)
     auto* bodyHBox = new QHBoxLayout();
 
-    auto* leftPanel = new QWidget(this);
-    leftPanel->setFixedWidth(250);
-    auto* leftVBox = new QVBoxLayout(leftPanel);
-    leftVBox->setContentsMargins(0, 0, 0, 0);
-    auto* addGtrBtn = new QPushButton(QStringLiteral("+ 新增电吉他轨"), leftPanel);
-    auto* addBassBtn = new QPushButton(QStringLiteral("+ 新增电贝斯轨"), leftPanel);
-    auto* addDrumBtn = new QPushButton(QStringLiteral("+ 新增爵士鼓轨"), leftPanel);
-    trackList_ = new QListWidget(leftPanel);
-    // TODO(刘翔宇): 将左侧列表升级为包含 [音量滑块 + M + S + OD/DLY/LPF 三个效果器开关 + 删除按钮] 的轨道卡片面板
-    leftVBox->addWidget(addGtrBtn);
-    leftVBox->addWidget(addBassBtn);
-    leftVBox->addWidget(addDrumBtn);
-    leftVBox->addWidget(trackList_, 1);
-    bodyHBox->addWidget(leftPanel);
+    trackSidebar_ = new TrackSidebar(facade_, this);
+    bodyHBox->addWidget(trackSidebar_);
 
     auto* rightVBox = new QVBoxLayout();
     toolBarStack_ = new QStackedWidget(this);
@@ -190,17 +179,11 @@ MainWindow::MainWindow(TabGrooveFacade& facade, QWidget* parent)
         facade_.setMetronomeEnabled(on);
     });//衔接上信号器
 
-
-    connect(addGtrBtn, &QPushButton::clicked, this, [this]() {
-        selectedTrackIdx_ = facade_.addTrack(InstrumentKind::ElectricGuitar, "过载电吉他");
-    });
-    connect(addBassBtn, &QPushButton::clicked, this, [this]() {
-        selectedTrackIdx_ = facade_.addTrack(InstrumentKind::ElectricBass, "电贝斯");
-    });
-    connect(addDrumBtn, &QPushButton::clicked, this, [this]() {
-        selectedTrackIdx_ = facade_.addTrack(InstrumentKind::DrumKit, "标准爵士鼓");
-    });
-    connect(trackList_, &QListWidget::currentRowChanged, this, &MainWindow::onSelectedTrackChanged);
+connect(trackSidebar_, &TrackSidebar::trackSelected, this, &MainWindow::onSelectedTrackChanged);
+connect(trackSidebar_, &TrackSidebar::trackAdded, this, [this](int newIdx) {
+    selectedTrackIdx_ = newIdx;
+    rebuildUiFromSnapshot();
+});
 
     connect(stringToolBar_, &StringToolBarWidget::deleteSelectedNoteRequested, this, [this]() {
         tabCanvas_->deleteSelectedNote();
@@ -250,25 +233,17 @@ void MainWindow::rebuildUiFromSnapshot() {
 
     selectedTrackIdx_ = std::clamp(selectedTrackIdx_, 0, std::max(0, static_cast<int>(snap->tracks.size()) - 1));
 
-    trackList_->blockSignals(true);
-    trackList_->clear();
-    for (int i = 0; i < static_cast<int>(snap->tracks.size()); ++i) {
-        const auto& t = snap->tracks[static_cast<size_t>(i)];
-        QString tag = QStringLiteral(" [6弦]");
-        if (t.kind == InstrumentKind::ElectricBass) tag = QStringLiteral(" [4弦]");
-        else if (t.kind == InstrumentKind::DrumKit) tag = QStringLiteral(" [5线鼓谱]");
-        trackList_->addItem(QString::fromUtf8(t.name.c_str()) + tag);
-    }
-    trackList_->setCurrentRow(selectedTrackIdx_);
-    trackList_->blockSignals(false);
+   trackSidebar_->syncFromSnapshot(*snap, selectedTrackIdx_);
 
     onSelectedTrackChanged(selectedTrackIdx_);
 }
 
 void MainWindow::onSelectedTrackChanged(int row) {
+
     auto snap = facade_.getSnapshot();
     if (!snap || row < 0 || row >= static_cast<int>(snap->tracks.size())) return;
     selectedTrackIdx_ = row;
+     trackSidebar_->syncFromSnapshot(*snap, selectedTrackIdx_);
 
     const auto& track = snap->tracks[static_cast<size_t>(row)];
     if (track.kind == InstrumentKind::DrumKit) {
