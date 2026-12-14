@@ -25,12 +25,21 @@ if(APPLE)
 endif()
 
 option(TABGROOVE_BUILD_GUI "Build Qt6 Widgets desktop GUI target" ON)
+option(TABGROOVE_ENABLE_SANITIZERS "Enable ASan and UBSan memory/UB checks" ${APPLE})
 
 # ============================================================================
 # Subsystem A: Pure C++17 Core / Audio / IO Library (Zero Qt dependency)
 # Owner: 倪天夏 (Captain)
 # ============================================================================
 set(TABGROOVE_CORE_SOURCES
+    src/core/Track.cpp
+    src/core/EditCommand.cpp
+    src/audio/WavReader.cpp
+    src/audio/AudioEffect.cpp
+    src/audio/Instrument.cpp
+    src/audio/AudioEngine.cpp
+    src/io/FileExporter.cpp
+    src/io/ProjectSerializer.cpp
     src/core/TabGrooveFacade.cpp
 )
 
@@ -42,6 +51,11 @@ target_include_directories(tabgroove_core
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party
 )
+
+if(TABGROOVE_ENABLE_SANITIZERS AND NOT MSVC)
+    target_compile_options(tabgroove_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(tabgroove_core PUBLIC -fsanitize=address,undefined)
+endif()
 
 if(APPLE)
     find_library(COREAUDIO_LIB CoreAudio)
@@ -58,6 +72,7 @@ endif()
 
 # Pure C++17 CLI test executable for Subsystem A independent verification
 add_executable(engine_cli_test tests/engine_cli_test.cpp)
+target_include_directories(engine_cli_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(engine_cli_test PRIVATE tabgroove_core)
 
 # ============================================================================

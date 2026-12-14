@@ -1,183 +1,84 @@
 #include "TabGrooveFacade.h"
+#include "audio/AudioEngine.h"
+#include "core/EditCommand.h"
+#include "core/Track.h"
+#include "io/FileExporter.h"
+#include "io/ProjectSerializer.h"
 
 #include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <cstdint>
-#include <filesystem>
-#include <fstream>
 #include <mutex>
 
 namespace tabgroove {
 
-namespace {
-
-std::vector<int> defaultTuningForKind(InstrumentKind kind) {
-    switch (kind) {
-        case InstrumentKind::AcousticGuitar:
-        case InstrumentKind::ElectricGuitar:
-            // stringIdx 0..5 -> 1弦 e4 (64) 到 6弦 E2 (40)
-            return {64, 59, 55, 50, 45, 40};
-        case InstrumentKind::ElectricBass:
-            // stringIdx 0..3 -> 1弦 G2 (43) 到 4弦 E1 (28)
-            return {43, 38, 33, 28};
-        case InstrumentKind::DrumKit:
-            return {};
-    }
-    return {};
-}
-
-int stringCountForKind(InstrumentKind kind) {
-    if (kind == InstrumentKind::AcousticGuitar || kind == InstrumentKind::ElectricGuitar) return 6;
-    if (kind == InstrumentKind::ElectricBass) return 4;
-    return 0;
-}
-
-StringMeasureData makeEmptyStringMeasure(int stringCount, int slotsPerBar) {
-    StringMeasureData m;
-    m.notes.assign(static_cast<size_t>(stringCount),
-                   std::vector<StringNoteData>(static_cast<size_t>(slotsPerBar)));
-    return m;
-}
-
-DrumMeasureData makeEmptyDrumMeasure(int slotsPerBar) {
-    DrumMeasureData m;
-    m.slotHits.assign(static_cast<size_t>(slotsPerBar), {});
-    return m;
-}
-
-TrackSnapshot makeTrack(InstrumentKind kind, const std::string& name, int measureCount, int slotsPerBar) {
-    TrackSnapshot t;
-    t.name = name;
-    t.kind = kind;
-    t.stringCount = stringCountForKind(kind);
-    t.tuningMidi = defaultTuningForKind(kind);
-    t.volume = 0.8f;
-    t.overdriveEnabled = (kind == InstrumentKind::ElectricGuitar);
-
-    if (kind == InstrumentKind::DrumKit) {
-        t.drumMeasures.assign(static_cast<size_t>(measureCount), makeEmptyDrumMeasure(slotsPerBar));
-    } else {
-        t.stringMeasures.assign(static_cast<size_t>(measureCount),
-                                makeEmptyStringMeasure(t.stringCount, slotsPerBar));
-    }
-    return t;
-}
-
-void applyMonophonicStringNote(StringMeasureData& measure, int stringIdx, int slotIdx,
-                               int fret, int durationSteps, Articulation tech) {
-    auto& row = measure.notes[static_cast<size_t>(stringIdx)];
-    const int slotsPerBar = static_cast<int>(row.size());
-    const int clampedDur = std::max(1, std::min(durationSteps, slotsPerBar - slotIdx));
-
-    // 1. 截断前面延伸越过 slotIdx 的同弦旧音符
-    for (int p = 0; p < slotIdx; ++p) {
-        if (row[static_cast<size_t>(p)].fret >= 0 &&
-            p + row[static_cast<size_t>(p)].durationSteps > slotIdx) {
-            row[static_cast<size_t>(p)].durationSteps = slotIdx - p;
-        }
-    }
-    // 2. 清除被当前新音符时值区间覆盖的后续同弦旧音符
-    for (int s = slotIdx + 1; s < slotIdx + clampedDur && s < slotsPerBar; ++s) {
-        row[static_cast<size_t>(s)] = StringNoteData{};
-    }
-
-    StringNoteData note;
-    note.fret = std::clamp(fret, 0, 24);
-    note.durationSteps = clampedDur;
-    note.articulation = tech;
-    row[static_cast<size_t>(slotIdx)] = note;
-}
-
-void putDrumHit(DrumMeasureData& measure, int slotIdx, DrumPiece piece, VelocityLevel vel) {
-    auto& hits = measure.slotHits[static_cast<size_t>(slotIdx)];
-    // 同槽内闭镲与开镲自动互斥，同种鼓件覆盖更新力度
-    hits.erase(std::remove_if(hits.begin(), hits.end(), [&](const DrumHitData& h) {
-        if (h.piece == piece) return true;
-        if (piece == DrumPiece::ClosedHiHat && h.piece == DrumPiece::OpenHiHat) return true;
-        if (piece == DrumPiece::OpenHiHat && h.piece == DrumPiece::ClosedHiHat) return true;
-        return false;
-    }), hits.end());
-    hits.push_back(DrumHitData{piece, vel});
-}
-
-std::filesystem::path toFsPath(const std::string& utf8Path) {
-#if defined(__cpp_char8_t)
-    return std::filesystem::path(std::u8string(utf8Path.begin(), utf8Path.end()));
-#else
-    return std::filesystem::u8path(utf8Path);
-#endif
-}
-
-} // namespace
-
 struct TabGrooveFacade::Impl {
     mutable std::mutex mutex;
-    SongSnapshot workingSong;
+    SongModel workingSong;
     std::shared_ptr<const SongSnapshot> publishedSnapshot;
 
-    std::vector<SongSnapshot> undoStack;
-    std::vector<SongSnapshot> redoStack;
+    CommandHistory history;
     std::function<void()> onSongChanged;
 
-    // Day 1 实时时钟模拟播放头（后续由子系统 A 替换为 miniaudio 精确音频采样时钟）
-    bool isPlaying = false;
-    double pausedElapsedSlots = 0.0;
-    std::chrono::steady_clock::time_point playStartTime;
+    // Stage 4 实时音频混音引擎（含 miniaudio 后端、节拍器、单音即时试听与采样级播放头）
+    AudioEngine audioEngine{44100};
 
     Impl() {
-        resetToDefaultProject();
+        resetToDefaultProjectLocked();
     }
 
-    void publishLocked() {
-        publishedSnapshot = std::make_shared<const SongSnapshot>(workingSong);
+    std::shared_ptr<const SongSnapshot> publishLocked() {
+        publishedSnapshot = std::make_shared<const SongSnapshot>(workingSong.buildSnapshot());
+        return publishedSnapshot;
     }
 
-    void notifyChanged() {
-        if (onSongChanged) {
-            onSongChanged();
+    void syncAudioAndNotify(const std::shared_ptr<const SongSnapshot>& snap) {
+        if (snap) {
+            audioEngine.updateSnapshot(snap);
+        }
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            cb = onSongChanged;
+        }
+        if (cb) {
+            cb();
         }
     }
 
-    void pushUndoLocked() {
-        undoStack.push_back(workingSong);
-        if (undoStack.size() > 100) {
-            undoStack.erase(undoStack.begin());
+    std::shared_ptr<const SongSnapshot> executeCommandLocked(std::unique_ptr<EditCommand> cmd) {
+        if (!history.execute(std::move(cmd), workingSong)) {
+            return nullptr;
         }
-        redoStack.clear();
+        return publishLocked();
     }
 
-    void stopPlaybackLocked() {
-        isPlaying = false;
-        pausedElapsedSlots = 0.0;
+    Track* trackAtLocked(int trackIdx) {
+        if (trackIdx < 0 || trackIdx >= static_cast<int>(workingSong.tracks.size())) {
+            return nullptr;
+        }
+        return workingSong.tracks[static_cast<size_t>(trackIdx)].get();
     }
 
-    void resetToDefaultProject() {
-        std::lock_guard<std::mutex> lock(mutex);
-        stopPlaybackLocked();
-        undoStack.clear();
-        redoStack.clear();
+    std::shared_ptr<const SongSnapshot> resetToDefaultProjectLocked() {
+        history.clear();
 
-        SongSnapshot s;
+        SongModel s;
         s.title = "New TabGroove Project";
         s.bpm = 120;
         s.beatsPerBar = 4;
         s.slotsPerBar = 16;
         s.measureCount = 4;
         s.metronomeEnabled = false;
-        s.tracks.push_back(makeTrack(InstrumentKind::ElectricGuitar, "1. 过载电吉他", 4, 16));
-        s.tracks.push_back(makeTrack(InstrumentKind::DrumKit, "2. 标准爵士鼓", 4, 16));
+        s.tracks.push_back(createTrack(InstrumentKind::ElectricGuitar, "1. 过载电吉他", 4, 16));
+        s.tracks.push_back(createTrack(InstrumentKind::DrumKit, "2. 标准爵士鼓", 4, 16));
 
         workingSong = std::move(s);
-        publishLocked();
+        return publishLocked();
     }
 
-    void populateDemoLocked(int demoIndex) {
-        stopPlaybackLocked();
-        undoStack.clear();
-        redoStack.clear();
+    std::shared_ptr<const SongSnapshot> populateDemoLocked(int demoIndex) {
+        history.clear();
 
-        SongSnapshot s;
+        SongModel s;
         s.beatsPerBar = 4;
         s.slotsPerBar = 16;
         s.measureCount = 4;
@@ -186,9 +87,9 @@ struct TabGrooveFacade::Impl {
         if (demoIndex == 0) {
             s.title = "Demo 1 - Power Chord Rock Riff";
             s.bpm = 120;
-            auto gtr = makeTrack(InstrumentKind::ElectricGuitar, "Overdrive Guitar", 4, 16);
-            auto bass = makeTrack(InstrumentKind::ElectricBass, "Rock Bass", 4, 16);
-            auto drums = makeTrack(InstrumentKind::DrumKit, "Studio Drum Kit", 4, 16);
+            auto gtr = std::make_unique<StringTrack>(InstrumentKind::ElectricGuitar, "Overdrive Guitar", 4, 16);
+            auto bass = std::make_unique<StringTrack>(InstrumentKind::ElectricBass, "Rock Bass", 4, 16);
+            auto drums = std::make_unique<DrumTrack>("Studio Drum Kit", 4, 16);
 
             const int roots[4] = {0, 3, 5, 3}; // E5 -> G5 -> A5 -> G5
             for (int m = 0; m < 4; ++m) {
@@ -196,63 +97,71 @@ struct TabGrooveFacade::Impl {
                 for (int beat = 0; beat < 4; ++beat) {
                     const int slot = beat * 4;
                     Articulation art = (beat % 2 == 1) ? Articulation::PalmMute : Articulation::Normal;
-                    applyMonophonicStringNote(gtr.stringMeasures[static_cast<size_t>(m)], 5, slot, r, 4, art);
-                    applyMonophonicStringNote(gtr.stringMeasures[static_cast<size_t>(m)], 4, slot, r + 2, 4, art);
-                    applyMonophonicStringNote(bass.stringMeasures[static_cast<size_t>(m)], 3, slot, r, 4, Articulation::Normal);
+                    gtr->setNote(m, slot, 5, r, 4, art);
+                    gtr->setNote(m, slot, 4, r + 2, 4, art);
+                    bass->setNote(m, slot, 3, r, 4, Articulation::Normal);
                 }
                 for (int slot = 0; slot < 16; slot += 2) {
-                    putDrumHit(drums.drumMeasures[static_cast<size_t>(m)], slot,
-                               (slot == 14) ? DrumPiece::OpenHiHat : DrumPiece::ClosedHiHat,
-                               (slot % 4 == 0) ? VelocityLevel::Accent : VelocityLevel::Normal);
+                    drums->setHit(m, slot,
+                                  (slot == 14) ? DrumPiece::OpenHiHat : DrumPiece::ClosedHiHat,
+                                  (slot % 4 == 0) ? VelocityLevel::Accent : VelocityLevel::Normal);
                 }
                 if (m == 0) {
-                    putDrumHit(drums.drumMeasures[0], 0, DrumPiece::Crash, VelocityLevel::Accent);
+                    drums->setHit(0, 0, DrumPiece::Crash, VelocityLevel::Accent);
                 }
-                putDrumHit(drums.drumMeasures[static_cast<size_t>(m)], 0, DrumPiece::Kick, VelocityLevel::Accent);
-                putDrumHit(drums.drumMeasures[static_cast<size_t>(m)], 8, DrumPiece::Kick, VelocityLevel::Normal);
-                putDrumHit(drums.drumMeasures[static_cast<size_t>(m)], 10, DrumPiece::Kick, VelocityLevel::Normal);
-                putDrumHit(drums.drumMeasures[static_cast<size_t>(m)], 4, DrumPiece::Snare, VelocityLevel::Accent);
-                putDrumHit(drums.drumMeasures[static_cast<size_t>(m)], 12, DrumPiece::Snare, VelocityLevel::Accent);
+                drums->setHit(m, 0, DrumPiece::Kick, VelocityLevel::Accent);
+                drums->setHit(m, 8, DrumPiece::Kick, VelocityLevel::Normal);
+                drums->setHit(m, 10, DrumPiece::Kick, VelocityLevel::Normal);
+                drums->setHit(m, 4, DrumPiece::Snare, VelocityLevel::Accent);
+                drums->setHit(m, 12, DrumPiece::Snare, VelocityLevel::Accent);
             }
-            s.tracks = {std::move(gtr), std::move(bass), std::move(drums)};
+            s.tracks.push_back(std::move(gtr));
+            s.tracks.push_back(std::move(bass));
+            s.tracks.push_back(std::move(drums));
         } else {
             s.title = "Demo 2 - Acoustic Arpeggio & Jazz-Funk Groove";
             s.bpm = 96;
-            auto gtr = makeTrack(InstrumentKind::AcousticGuitar, "Acoustic Guitar", 4, 16);
-            gtr.delayEnabled = true;
-            auto drums = makeTrack(InstrumentKind::DrumKit, "Jazz-Funk Drums", 4, 16);
+            auto gtr = std::make_unique<StringTrack>(InstrumentKind::AcousticGuitar, "Acoustic Guitar", 4, 16);
+            gtr->setEffectEnabled(EffectKind::Delay, true);
+            auto drums = std::make_unique<DrumTrack>("Jazz-Funk Drums", 4, 16);
 
             for (int m = 0; m < 4; ++m) {
                 // Am7 -> Cmaj7 arpeggio with LetRing
                 const int bassFret = (m % 2 == 0) ? 0 : 3;
-                applyMonophonicStringNote(gtr.stringMeasures[static_cast<size_t>(m)], 4, 0, bassFret, 4, Articulation::LetRing);
-                applyMonophonicStringNote(gtr.stringMeasures[static_cast<size_t>(m)], 3, 2, 2, 4, Articulation::LetRing);
-                applyMonophonicStringNote(gtr.stringMeasures[static_cast<size_t>(m)], 2, 4, 0, 4, Articulation::LetRing);
-                applyMonophonicStringNote(gtr.stringMeasures[static_cast<size_t>(m)], 1, 6, 1, 4, Articulation::LetRing);
-                applyMonophonicStringNote(gtr.stringMeasures[static_cast<size_t>(m)], 0, 8, 0, 4, Articulation::LetRing);
-                applyMonophonicStringNote(gtr.stringMeasures[static_cast<size_t>(m)], 1, 12, 3, 4, Articulation::Slide);
+                gtr->setNote(m, 0, 4, bassFret, 4, Articulation::LetRing);
+                gtr->setNote(m, 2, 3, 2, 4, Articulation::LetRing);
+                gtr->setNote(m, 4, 2, 0, 4, Articulation::LetRing);
+                gtr->setNote(m, 6, 1, 1, 4, Articulation::LetRing);
+                gtr->setNote(m, 8, 0, 0, 4, Articulation::LetRing);
+                gtr->setNote(m, 12, 1, 3, 4, Articulation::Slide);
 
                 for (int slot = 0; slot < 16; slot += 2) {
-                    putDrumHit(drums.drumMeasures[static_cast<size_t>(m)], slot, DrumPiece::Ride, VelocityLevel::Normal);
+                    drums->setHit(m, slot, DrumPiece::Ride, VelocityLevel::Normal);
                 }
-                putDrumHit(drums.drumMeasures[static_cast<size_t>(m)], 0, DrumPiece::Kick, VelocityLevel::Accent);
-                putDrumHit(drums.drumMeasures[static_cast<size_t>(m)], 6, DrumPiece::Kick, VelocityLevel::Normal);
-                putDrumHit(drums.drumMeasures[static_cast<size_t>(m)], 4, DrumPiece::Snare, VelocityLevel::Accent);
-                putDrumHit(drums.drumMeasures[static_cast<size_t>(m)], 7, DrumPiece::Snare, VelocityLevel::Ghost);
-                putDrumHit(drums.drumMeasures[static_cast<size_t>(m)], 9, DrumPiece::Snare, VelocityLevel::Ghost);
-                putDrumHit(drums.drumMeasures[static_cast<size_t>(m)], 12, DrumPiece::Snare, VelocityLevel::Accent);
+                drums->setHit(m, 0, DrumPiece::Kick, VelocityLevel::Accent);
+                drums->setHit(m, 6, DrumPiece::Kick, VelocityLevel::Normal);
+                drums->setHit(m, 4, DrumPiece::Snare, VelocityLevel::Accent);
+                drums->setHit(m, 7, DrumPiece::Snare, VelocityLevel::Ghost);
+                drums->setHit(m, 9, DrumPiece::Snare, VelocityLevel::Ghost);
+                drums->setHit(m, 12, DrumPiece::Snare, VelocityLevel::Accent);
             }
-            s.tracks = {std::move(gtr), std::move(drums)};
+            s.tracks.push_back(std::move(gtr));
+            s.tracks.push_back(std::move(drums));
         }
 
         workingSong = std::move(s);
-        publishLocked();
+        return publishLocked();
     }
 };
 
 TabGrooveFacade::TabGrooveFacade() : impl_(std::make_unique<Impl>()) {
-    // 默认启动直接加载 Demo 0 以便 UI 第一时间看到丰富谱面效果
-    impl_->populateDemoLocked(0);
+    // 默认启动直接加载 Demo 0 以便 UI 第一时间看到丰富谱面效果并同步至音频引擎
+    std::shared_ptr<const SongSnapshot> snap;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        snap = impl_->populateDemoLocked(0);
+    }
+    impl_->audioEngine.updateSnapshot(snap);
 }
 
 TabGrooveFacade::~TabGrooveFacade() = default;
@@ -264,493 +173,342 @@ std::shared_ptr<const SongSnapshot> TabGrooveFacade::getSnapshot() const {
 
 bool TabGrooveFacade::canUndo() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return !impl_->undoStack.empty();
+    return impl_->history.canUndo();
 }
 
 bool TabGrooveFacade::canRedo() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return !impl_->redoStack.empty();
+    return impl_->history.canRedo();
 }
 
 void TabGrooveFacade::setTitle(const std::string& utf8Title) {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (impl_->workingSong.title == utf8Title) return;
-        impl_->pushUndoLocked();
-        impl_->workingSong.title = utf8Title;
-        impl_->publishLocked();
+        snap = impl_->executeCommandLocked(std::make_unique<SetTitleCommand>(utf8Title));
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::setBpm(int bpm) {
     const int clamped = std::clamp(bpm, 40, 240);
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         if (impl_->workingSong.bpm == clamped) return;
-        if (impl_->isPlaying) {
-            const auto now = std::chrono::steady_clock::now();
-            const double sec = std::chrono::duration<double>(now - impl_->playStartTime).count();
-            const double oldSlotSec = 15.0 / static_cast<double>(impl_->workingSong.bpm);
-            impl_->pausedElapsedSlots += sec / oldSlotSec;
-            impl_->playStartTime = now;
-        }
-        impl_->pushUndoLocked();
-        impl_->workingSong.bpm = clamped;
-        impl_->publishLocked();
+        snap = impl_->executeCommandLocked(std::make_unique<SetBpmCommand>(clamped));
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::setTimeSignature(int beatsPerBar) {
     if (beatsPerBar != 3 && beatsPerBar != 4) return;
     const int newSlots = beatsPerBar * 4;
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         if (impl_->workingSong.beatsPerBar == beatsPerBar) return;
-        impl_->pushUndoLocked();
-        impl_->workingSong.beatsPerBar = beatsPerBar;
-        impl_->workingSong.slotsPerBar = newSlots;
-
-        for (auto& t : impl_->workingSong.tracks) {
-            if (t.kind == InstrumentKind::DrumKit) {
-                for (auto& m : t.drumMeasures) {
-                    m.slotHits.resize(static_cast<size_t>(newSlots));
+        snap = impl_->executeCommandLocked(std::make_unique<SongStructureCommand>(
+            [beatsPerBar, newSlots](SongModel& song) {
+                song.beatsPerBar = beatsPerBar;
+                song.slotsPerBar = newSlots;
+                for (auto& track : song.tracks) {
+                    track->resizeSlotsPerBar(newSlots);
                 }
-            } else {
-                for (auto& m : t.stringMeasures) {
-                    for (auto& sRow : m.notes) {
-                        sRow.resize(static_cast<size_t>(newSlots));
-                        for (int s = 0; s < newSlots; ++s) {
-                            if (sRow[static_cast<size_t>(s)].fret >= 0) {
-                                sRow[static_cast<size_t>(s)].durationSteps =
-                                    std::min(sRow[static_cast<size_t>(s)].durationSteps, newSlots - s);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        impl_->publishLocked();
+            }));
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
 }
 
 int TabGrooveFacade::addTrack(InstrumentKind kind, const std::string& utf8Name) {
     int newIdx = 0;
+    const std::string finalName = utf8Name.empty() ? "New Track" : utf8Name;
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->pushUndoLocked();
-        impl_->workingSong.tracks.push_back(
-            makeTrack(kind, utf8Name.empty() ? "New Track" : utf8Name,
-                      impl_->workingSong.measureCount, impl_->workingSong.slotsPerBar));
+        snap = impl_->executeCommandLocked(std::make_unique<SongStructureCommand>(
+            [kind, finalName](SongModel& song) {
+                song.tracks.push_back(createTrack(kind, finalName, song.measureCount, song.slotsPerBar));
+            }));
         newIdx = static_cast<int>(impl_->workingSong.tracks.size()) - 1;
-        impl_->publishLocked();
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
     return newIdx;
 }
 
 void TabGrooveFacade::removeTrack(int trackIdx) {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         if (impl_->workingSong.tracks.size() <= 1) return;
         if (trackIdx < 0 || trackIdx >= static_cast<int>(impl_->workingSong.tracks.size())) return;
-        impl_->pushUndoLocked();
-        impl_->workingSong.tracks.erase(impl_->workingSong.tracks.begin() + trackIdx);
-        impl_->publishLocked();
+        snap = impl_->executeCommandLocked(std::make_unique<SongStructureCommand>(
+            [trackIdx](SongModel& song) {
+                if (song.tracks.size() > 1 &&
+                    trackIdx >= 0 && trackIdx < static_cast<int>(song.tracks.size())) {
+                    song.tracks.erase(song.tracks.begin() + trackIdx);
+                }
+            }));
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::addMeasure() {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->pushUndoLocked();
-        impl_->workingSong.measureCount += 1;
-        const int slots = impl_->workingSong.slotsPerBar;
-        for (auto& t : impl_->workingSong.tracks) {
-            if (t.kind == InstrumentKind::DrumKit) {
-                t.drumMeasures.push_back(makeEmptyDrumMeasure(slots));
-            } else {
-                t.stringMeasures.push_back(makeEmptyStringMeasure(t.stringCount, slots));
-            }
-        }
-        impl_->publishLocked();
+        snap = impl_->executeCommandLocked(std::make_unique<SongStructureCommand>(
+            [](SongModel& song) {
+                song.measureCount += 1;
+                for (auto& track : song.tracks) {
+                    track->addMeasure(song.slotsPerBar);
+                }
+            }));
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::removeLastMeasure() {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         if (impl_->workingSong.measureCount <= 1) return;
-        impl_->pushUndoLocked();
-        impl_->workingSong.measureCount -= 1;
-        for (auto& t : impl_->workingSong.tracks) {
-            if (t.kind == InstrumentKind::DrumKit && !t.drumMeasures.empty()) {
-                t.drumMeasures.pop_back();
-            } else if (!t.stringMeasures.empty()) {
-                t.stringMeasures.pop_back();
-            }
-        }
-        impl_->publishLocked();
+        snap = impl_->executeCommandLocked(std::make_unique<SongStructureCommand>(
+            [](SongModel& song) {
+                if (song.measureCount > 1) {
+                    song.measureCount -= 1;
+                    for (auto& track : song.tracks) {
+                        track->removeLastMeasure();
+                    }
+                }
+            }));
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::setStringNote(int trackIdx, int measureIdx, int slotIdx, int stringIdx,
                                     int fret, int durationSteps, Articulation tech) {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        auto& s = impl_->workingSong;
-        if (trackIdx < 0 || trackIdx >= static_cast<int>(s.tracks.size())) return;
-        auto& t = s.tracks[static_cast<size_t>(trackIdx)];
-        if (t.kind == InstrumentKind::DrumKit) return;
-        if (measureIdx < 0 || measureIdx >= s.measureCount) return;
-        if (slotIdx < 0 || slotIdx >= s.slotsPerBar) return;
-        if (stringIdx < 0 || stringIdx >= t.stringCount) return;
-        if (fret < 0 || fret > 24) return;
-
-        impl_->pushUndoLocked();
-        applyMonophonicStringNote(t.stringMeasures[static_cast<size_t>(measureIdx)],
-                                  stringIdx, slotIdx, fret, durationSteps, tech);
-        impl_->publishLocked();
+        snap = impl_->executeCommandLocked(std::make_unique<SetStringNoteCommand>(
+            trackIdx, measureIdx, slotIdx, stringIdx, fret, durationSteps, tech));
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::clearStringNote(int trackIdx, int measureIdx, int slotIdx, int stringIdx) {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        auto& s = impl_->workingSong;
-        if (trackIdx < 0 || trackIdx >= static_cast<int>(s.tracks.size())) return;
-        auto& t = s.tracks[static_cast<size_t>(trackIdx)];
-        if (t.kind == InstrumentKind::DrumKit) return;
-        if (measureIdx < 0 || measureIdx >= s.measureCount) return;
-        if (slotIdx < 0 || slotIdx >= s.slotsPerBar) return;
-        if (stringIdx < 0 || stringIdx >= t.stringCount) return;
-
-        auto& cell = t.stringMeasures[static_cast<size_t>(measureIdx)]
-                         .notes[static_cast<size_t>(stringIdx)][static_cast<size_t>(slotIdx)];
-        if (cell.fret < 0) return;
-
-        impl_->pushUndoLocked();
-        cell = StringNoteData{};
-        impl_->publishLocked();
+        snap = impl_->executeCommandLocked(std::make_unique<ClearStringNoteCommand>(
+            trackIdx, measureIdx, slotIdx, stringIdx));
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::setDrumHit(int trackIdx, int measureIdx, int slotIdx,
                                  DrumPiece piece, VelocityLevel vel) {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        auto& s = impl_->workingSong;
-        if (trackIdx < 0 || trackIdx >= static_cast<int>(s.tracks.size())) return;
-        auto& t = s.tracks[static_cast<size_t>(trackIdx)];
-        if (t.kind != InstrumentKind::DrumKit) return;
-        if (measureIdx < 0 || measureIdx >= s.measureCount) return;
-        if (slotIdx < 0 || slotIdx >= s.slotsPerBar) return;
-
-        impl_->pushUndoLocked();
-        putDrumHit(t.drumMeasures[static_cast<size_t>(measureIdx)], slotIdx, piece, vel);
-        impl_->publishLocked();
+        snap = impl_->executeCommandLocked(std::make_unique<SetDrumHitCommand>(
+            trackIdx, measureIdx, slotIdx, piece, vel));
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::clearDrumHit(int trackIdx, int measureIdx, int slotIdx, DrumPiece piece) {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        auto& s = impl_->workingSong;
-        if (trackIdx < 0 || trackIdx >= static_cast<int>(s.tracks.size())) return;
-        auto& t = s.tracks[static_cast<size_t>(trackIdx)];
-        if (t.kind != InstrumentKind::DrumKit) return;
-        if (measureIdx < 0 || measureIdx >= s.measureCount) return;
-        if (slotIdx < 0 || slotIdx >= s.slotsPerBar) return;
-
-        auto& hits = t.drumMeasures[static_cast<size_t>(measureIdx)].slotHits[static_cast<size_t>(slotIdx)];
-        const auto oldSize = hits.size();
-        impl_->pushUndoLocked();
-        hits.erase(std::remove_if(hits.begin(), hits.end(),
-                                  [&](const DrumHitData& h) { return h.piece == piece; }),
-                   hits.end());
-        if (hits.size() == oldSize) {
-            impl_->undoStack.pop_back();
-            return;
-        }
-        impl_->publishLocked();
+        snap = impl_->executeCommandLocked(std::make_unique<ClearDrumHitCommand>(
+            trackIdx, measureIdx, slotIdx, piece));
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::clearDrumMeasure(int trackIdx, int measureIdx) {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        auto& s = impl_->workingSong;
-        if (trackIdx < 0 || trackIdx >= static_cast<int>(s.tracks.size())) return;
-        auto& t = s.tracks[static_cast<size_t>(trackIdx)];
-        if (t.kind != InstrumentKind::DrumKit) return;
-        if (measureIdx < 0 || measureIdx >= s.measureCount) return;
-
-        impl_->pushUndoLocked();
-        t.drumMeasures[static_cast<size_t>(measureIdx)] = makeEmptyDrumMeasure(s.slotsPerBar);
-        impl_->publishLocked();
+        snap = impl_->executeCommandLocked(std::make_unique<ClearDrumMeasureCommand>(
+            trackIdx, measureIdx));
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::setTrackVolume(int trackIdx, float volume0To1) {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (trackIdx < 0 || trackIdx >= static_cast<int>(impl_->workingSong.tracks.size())) return;
-        impl_->workingSong.tracks[static_cast<size_t>(trackIdx)].volume = std::clamp(volume0To1, 0.0f, 1.0f);
-        impl_->publishLocked();
+        auto* track = impl_->trackAtLocked(trackIdx);
+        if (!track) return;
+        track->setVolume(volume0To1);
+        snap = impl_->publishLocked();
     }
-    impl_->notifyChanged();
+    impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::setTrackMute(int trackIdx, bool muted) {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (trackIdx < 0 || trackIdx >= static_cast<int>(impl_->workingSong.tracks.size())) return;
-        impl_->workingSong.tracks[static_cast<size_t>(trackIdx)].muted = muted;
-        impl_->publishLocked();
+        auto* track = impl_->trackAtLocked(trackIdx);
+        if (!track) return;
+        track->setMuted(muted);
+        snap = impl_->publishLocked();
     }
-    impl_->notifyChanged();
+    impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::setTrackSolo(int trackIdx, bool soloed) {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (trackIdx < 0 || trackIdx >= static_cast<int>(impl_->workingSong.tracks.size())) return;
-        impl_->workingSong.tracks[static_cast<size_t>(trackIdx)].soloed = soloed;
-        impl_->publishLocked();
+        auto* track = impl_->trackAtLocked(trackIdx);
+        if (!track) return;
+        track->setSoloed(soloed);
+        snap = impl_->publishLocked();
     }
-    impl_->notifyChanged();
+    impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::setTrackEffect(int trackIdx, EffectKind effect, bool enabled) {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (trackIdx < 0 || trackIdx >= static_cast<int>(impl_->workingSong.tracks.size())) return;
-        auto& t = impl_->workingSong.tracks[static_cast<size_t>(trackIdx)];
-        switch (effect) {
-            case EffectKind::Overdrive: t.overdriveEnabled = enabled; break;
-            case EffectKind::Delay:     t.delayEnabled = enabled; break;
-            case EffectKind::LowPass:   t.lowPassEnabled = enabled; break;
-        }
-        impl_->publishLocked();
+        auto* track = impl_->trackAtLocked(trackIdx);
+        if (!track) return;
+        track->setEffectEnabled(effect, enabled);
+        snap = impl_->publishLocked();
     }
-    impl_->notifyChanged();
+    impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::undo() {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (impl_->undoStack.empty()) return;
-        impl_->redoStack.push_back(impl_->workingSong);
-        impl_->workingSong = std::move(impl_->undoStack.back());
-        impl_->undoStack.pop_back();
-        impl_->publishLocked();
+        if (impl_->history.undo(impl_->workingSong)) {
+            snap = impl_->publishLocked();
+        }
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::redo() {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (impl_->redoStack.empty()) return;
-        impl_->undoStack.push_back(impl_->workingSong);
-        impl_->workingSong = std::move(impl_->redoStack.back());
-        impl_->redoStack.pop_back();
-        impl_->publishLocked();
+        if (impl_->history.redo(impl_->workingSong)) {
+            snap = impl_->publishLocked();
+        }
     }
-    impl_->notifyChanged();
+    if (snap) impl_->syncAudioAndNotify(snap);
 }
 
 void TabGrooveFacade::play() {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (impl_->isPlaying) return;
-    const double totalSlots =
-        static_cast<double>(impl_->workingSong.measureCount * impl_->workingSong.slotsPerBar);
-    if (impl_->pausedElapsedSlots >= totalSlots) {
-        impl_->pausedElapsedSlots = 0.0;
-    }
-    impl_->playStartTime = std::chrono::steady_clock::now();
-    impl_->isPlaying = true;
+    impl_->audioEngine.play();
 }
 
 void TabGrooveFacade::pause() {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (!impl_->isPlaying) return;
-    const auto now = std::chrono::steady_clock::now();
-    const double sec = std::chrono::duration<double>(now - impl_->playStartTime).count();
-    const double slotSec = 15.0 / static_cast<double>(impl_->workingSong.bpm);
-    impl_->pausedElapsedSlots += sec / slotSec;
-    impl_->isPlaying = false;
+    impl_->audioEngine.pause();
 }
 
 void TabGrooveFacade::stop() {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->stopPlaybackLocked();
+    impl_->audioEngine.stop();
 }
 
 void TabGrooveFacade::seek(int measureIdx, int slotIdx) {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    const int m = std::clamp(measureIdx, 0, std::max(0, impl_->workingSong.measureCount - 1));
-    const int s = std::clamp(slotIdx, 0, std::max(0, impl_->workingSong.slotsPerBar - 1));
-    impl_->pausedElapsedSlots = static_cast<double>(m * impl_->workingSong.slotsPerBar + s);
-    if (impl_->isPlaying) {
-        impl_->playStartTime = std::chrono::steady_clock::now();
-    }
+    impl_->audioEngine.seek(measureIdx, slotIdx);
 }
 
 void TabGrooveFacade::setMetronomeEnabled(bool enabled) {
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->workingSong.metronomeEnabled = enabled;
-        impl_->publishLocked();
+        snap = impl_->publishLocked();
     }
-    impl_->notifyChanged();
+    impl_->syncAudioAndNotify(snap);
 }
 
 PlayheadState TabGrooveFacade::getPlayhead() const {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    PlayheadState st;
-    const int slotsPerBar = std::max(1, impl_->workingSong.slotsPerBar);
-    const double totalSlots = static_cast<double>(impl_->workingSong.measureCount * slotsPerBar);
-
-    double elapsed = impl_->pausedElapsedSlots;
-    if (impl_->isPlaying) {
-        const auto now = std::chrono::steady_clock::now();
-        const double sec = std::chrono::duration<double>(now - impl_->playStartTime).count();
-        const double slotSec = 15.0 / static_cast<double>(impl_->workingSong.bpm);
-        elapsed += sec / slotSec;
-        if (elapsed >= totalSlots) {
-            // 播完最后一小节自动停止归零
-            impl_->isPlaying = false;
-            impl_->pausedElapsedSlots = 0.0;
-            elapsed = 0.0;
-        }
-    }
-
-    st.isPlaying = impl_->isPlaying;
-    const int wholeSlot = std::clamp(static_cast<int>(std::floor(elapsed)),
-                                     0, std::max(0, static_cast<int>(totalSlots) - 1));
-    st.currentMeasure = wholeSlot / slotsPerBar;
-    st.currentSlot = wholeSlot % slotsPerBar;
-    st.slotProgress = static_cast<float>(elapsed - std::floor(elapsed));
-    return st;
+    return impl_->audioEngine.getPlayhead();
 }
 
-void TabGrooveFacade::previewStringNote(int /*trackIdx*/, int /*stringIdx*/,
-                                        int /*fret*/, Articulation /*tech*/) {
-    // Day 1 Stub: 音频引擎接入后触发实时 Karplus-Strong 单音试听
+void TabGrooveFacade::previewStringNote(int trackIdx, int stringIdx, int fret, Articulation tech) {
+    if (fret < 0 || fret > 24) return;
+    auto snap = getSnapshot();
+    if (!snap || trackIdx < 0 || trackIdx >= static_cast<int>(snap->tracks.size())) return;
+
+    const auto& t = snap->tracks[static_cast<size_t>(trackIdx)];
+    if (t.kind == InstrumentKind::DrumKit) return;
+    if (stringIdx < 0 || stringIdx >= static_cast<int>(t.tuningMidi.size())) return;
+
+    const int midiNote = t.tuningMidi[static_cast<size_t>(stringIdx)] + fret;
+    impl_->audioEngine.previewStringNote(t.kind, midiNote, tech, stringIdx,
+                                         t.overdriveEnabled, t.delayEnabled, t.lowPassEnabled);
 }
 
-void TabGrooveFacade::previewDrumHit(DrumPiece /*piece*/, VelocityLevel /*vel*/) {
-    // Day 1 Stub: 音频引擎接入后触发真鼓 WAV 采样单音试听
+void TabGrooveFacade::previewDrumHit(DrumPiece piece, VelocityLevel vel) {
+    impl_->audioEngine.previewDrumHit(piece, vel);
 }
 
 void TabGrooveFacade::newProject() {
-    impl_->resetToDefaultProject();
-    impl_->notifyChanged();
+    impl_->audioEngine.stop();
+    std::shared_ptr<const SongSnapshot> snap;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        snap = impl_->resetToDefaultProjectLocked();
+    }
+    impl_->syncAudioAndNotify(snap);
 }
 
 Result TabGrooveFacade::loadDemo(int demoIndex) {
+    impl_->audioEngine.stop();
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->populateDemoLocked((demoIndex == 1) ? 1 : 0);
+        snap = impl_->populateDemoLocked((demoIndex == 1) ? 1 : 0);
     }
-    impl_->notifyChanged();
+    impl_->syncAudioAndNotify(snap);
     return {true, ""};
 }
 
 Result TabGrooveFacade::loadProjectJson(const std::string& utf8Path) {
-    std::ifstream in(toFsPath(utf8Path), std::ios::binary);
-    if (!in.is_open()) {
-        return {false, "无法打开工程文件，请检查路径是否存在：" + utf8Path};
+    SongModel loaded;
+    Result res = loadProjectFromJson(utf8Path, loaded);
+    if (!res.ok) {
+        return res;
     }
-    // Day 1 Stub: 验证 UTF-8/中文路径文件可读性并加载预设快照；完整 JSON 反序列化在 src/io 中实现
+
+    impl_->audioEngine.stop();
+    std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->populateDemoLocked(0);
-        impl_->workingSong.title = toFsPath(utf8Path).stem().u8string();
-        impl_->publishLocked();
+        impl_->history.clear();
+        impl_->workingSong = std::move(loaded);
+        snap = impl_->publishLocked();
     }
-    impl_->notifyChanged();
+    impl_->syncAudioAndNotify(snap);
     return {true, ""};
 }
 
 Result TabGrooveFacade::saveProjectJson(const std::string& utf8Path) {
-    std::ofstream out(toFsPath(utf8Path), std::ios::binary);
-    if (!out.is_open()) {
-        return {false, "无法写入工程文件：" + utf8Path};
-    }
     auto snap = getSnapshot();
-    out << "{\n"
-        << "  \"title\": \"" << snap->title << "\",\n"
-        << "  \"bpm\": " << snap->bpm << ",\n"
-        << "  \"beatsPerBar\": " << snap->beatsPerBar << ",\n"
-        << "  \"measureCount\": " << snap->measureCount << ",\n"
-        << "  \"trackCount\": " << snap->tracks.size() << "\n"
-        << "}\n";
-    return {true, ""};
+    return saveProjectToJson(*snap, utf8Path);
 }
 
 Result TabGrooveFacade::exportWav(const std::string& utf8Path) {
-    std::ofstream out(toFsPath(utf8Path), std::ios::binary);
-    if (!out.is_open()) {
-        return {false, "无法导出 WAV 文件：" + utf8Path};
-    }
-    // Day 1 Stub: 写入合法的 44 字节立体声 44.1kHz 16-bit WAV 头 + 0.5 秒静音帧供 UI 联调验证
-    const uint32_t sampleRate = 44100;
-    const uint16_t channels = 2;
-    const uint16_t bitsPerSample = 16;
-    const uint32_t numFrames = sampleRate / 2;
-    const uint32_t dataBytes = numFrames * channels * (bitsPerSample / 8);
-    const uint32_t riffSize = 36 + dataBytes;
-    const uint32_t byteRate = sampleRate * channels * (bitsPerSample / 8);
-    const uint16_t blockAlign = channels * (bitsPerSample / 8);
-
-    auto writeU32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
-    auto writeU16 = [&](uint16_t v) { out.write(reinterpret_cast<const char*>(&v), 2); };
-
-    out.write("RIFF", 4);
-    writeU32(riffSize);
-    out.write("WAVEfmt ", 8);
-    writeU32(16);
-    writeU16(1);
-    writeU16(channels);
-    writeU32(sampleRate);
-    writeU32(byteRate);
-    writeU16(blockAlign);
-    writeU16(bitsPerSample);
-    out.write("data", 4);
-    writeU32(dataBytes);
-    std::vector<char> silence(dataBytes, 0);
-    out.write(silence.data(), static_cast<std::streamsize>(silence.size()));
-    return {true, ""};
+    auto snap = getSnapshot();
+    return exportSongToWav(*snap, utf8Path, 44100);
 }
 
 Result TabGrooveFacade::exportMidi(const std::string& utf8Path) {
-    std::ofstream out(toFsPath(utf8Path), std::ios::binary);
-    if (!out.is_open()) {
-        return {false, "无法导出 MIDI 文件：" + utf8Path};
-    }
-    // Day 1 Stub: 写入最小合法 SMF Format 1 (PPQ=480) 文件头与结束轨，后续由 src/io/MidiExporter 替换
-    const unsigned char minimalSmf[] = {
-        'M', 'T', 'h', 'd', 0x00, 0x00, 0x00, 0x06,
-        0x00, 0x01, // Format 1
-        0x00, 0x01, // 1 track
-        0x01, 0xE0, // PPQ = 480
-        'M', 'T', 'r', 'k', 0x00, 0x00, 0x00, 0x04,
-        0x00, 0xFF, 0x2F, 0x00
-    };
-    out.write(reinterpret_cast<const char*>(minimalSmf), sizeof(minimalSmf));
-    return {true, ""};
+    auto snap = getSnapshot();
+    return exportSongToMidi(*snap, utf8Path);
 }
 
 void TabGrooveFacade::setOnSongChanged(std::function<void()> callback) {
