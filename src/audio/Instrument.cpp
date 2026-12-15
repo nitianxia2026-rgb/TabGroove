@@ -12,6 +12,7 @@ constexpr float kPi = 3.14159265358979323846f;
 
 double midiToHz(int midiNote) {
     return 440.0 * std::pow(2.0, (static_cast<double>(midiNote) - 69.0) / 12.0);
+    //按十二平均律把midi编号转成频率，69对应A4的440Hz
 }
 
 float velocityGain(VelocityLevel vel) {
@@ -21,23 +22,22 @@ float velocityGain(VelocityLevel vel) {
         case VelocityLevel::Accent: return 1.08f;
     }
     return 0.78f;
+    //把鼓的轻音、正常、重音三档映射成不同音量倍数
 }
 
-} // namespace
+}
 
-// ============================================================================
-// KarplusStrongInstrument
-// ============================================================================
+////////////弦乐物理建模实现
 
 KarplusStrongInstrument::KarplusStrongInstrument(uint32_t sampleRate, StringToneProfile profile)
     : sampleRate_(std::max<uint32_t>(8000, sampleRate)), profile_(profile) {}
 
 float KarplusStrongInstrument::nextNoise() {
-    // Xorshift32 确定性快速伪随机，音频回调安全且零系统调用
     rngState_ ^= rngState_ << 13;
     rngState_ ^= rngState_ >> 17;
     rngState_ ^= rngState_ << 5;
     return (static_cast<float>(rngState_ & 0xFFFFu) / 32767.5f) - 1.0f;
+    //手写一个很轻量的伪随机数，不用系统rand()怕有全局锁拖慢音频线程
 }
 
 void KarplusStrongInstrument::triggerStringNote(int midiNote, int durationSamples,
@@ -47,9 +47,10 @@ void KarplusStrongInstrument::triggerStringNote(int midiNote, int durationSample
     const double targetDelay = std::clamp(
         static_cast<double>(sampleRate_) / targetFreqHz,
         16.0, static_cast<double>(kMaxDelayLine - 4));
-    const int slideDuration = std::max(1, static_cast<int>(sampleRate_ * 0.085)); // 85ms 真实手指滑品时间
+    //采样率除以频率就是这根弦振一圈要经过多少个采样点
+    const int slideDuration = std::max(1, static_cast<int>(sampleRate_ * 0.085));
+    //手指滑品的时间大概按85ms来算
 
-    // 0. 同弦连音滑音（Legato Slide，例如 1/2）：若同一根弦上已有正在振动的音，不重新拨弦，直接平滑改变弦长滑向目标音高
     if (tech == Articulation::Slide && stringIdx >= 0) {
         for (auto& v : voices_) {
             if (v.active && v.stringIdx == stringIdx && !v.releasing &&
@@ -61,11 +62,11 @@ void KarplusStrongInstrument::triggerStringNote(int midiNote, int durationSample
                 v.decay = profile_.baseDecay;
                 v.alpha = profile_.loopAlpha;
                 return;
+                //同一根弦上如果已经有音在响而且新音是滑音，就不重新拨弦，直接改延迟长度滑过去
             }
         }
     }
 
-    // 1. 同弦单音截断：让同一根弦上正在发声的旧复音快速平滑淡出（3ms，防爆音）
     const int quickFade = std::max(1, static_cast<int>(sampleRate_ * 0.003));
     if (stringIdx >= 0) {
         for (auto& v : voices_) {
@@ -73,11 +74,11 @@ void KarplusStrongInstrument::triggerStringNote(int midiNote, int durationSample
                 v.releasing = true;
                 v.totalReleaseSamples = quickFade;
                 v.releaseSamples = quickFade;
+                //同一根弦不能同时响两个音，让旧音在3ms里淡出，直接截零会有咔哒爆音
             }
         }
     }
 
-    // 2. 分配空闲复音（若全满则抢占最早进入释放或剩余最短的复音）
     Voice* chosen = nullptr;
     for (auto& v : voices_) {
         if (!v.active) {
@@ -94,15 +95,16 @@ void KarplusStrongInstrument::triggerStringNote(int midiNote, int durationSample
                 chosen = &v;
             }
         }
+        //8个复音全占满的话，挑一个快结束或者已经在淡出的槽位抢占过来
     }
 
-    // 独立滑入音符（如 /3）：从低两品(midiNote - 2)起音，85ms 内平滑缩短弦长并稳稳落在目标品位
     double startDelay = targetDelay;
     if (tech == Articulation::Slide) {
         const int startMidi = std::max(24, clampedMidi - 2);
         startDelay = std::clamp(
             static_cast<double>(sampleRate_) / midiToHz(startMidi),
             16.0, static_cast<double>(kMaxDelayLine - 4));
+        //独立滑入音符默认从低两品起音，再滑到目标品位
     }
 
     const size_t initLen = std::clamp<size_t>(
@@ -113,6 +115,7 @@ void KarplusStrongInstrument::triggerStringNote(int midiNote, int durationSample
     v.stringIdx = stringIdx;
     v.line.fill(0.0f);
     v.writePos = initLen % kMaxDelayLine;
+    //写指针摆在初始激发波形的后面，之后每次固定往后走一格
     v.samplesRendered = 0;
     v.currentDelay = startDelay;
     v.targetDelay = targetDelay;
@@ -126,7 +129,6 @@ void KarplusStrongInstrument::triggerStringNote(int midiNote, int durationSample
     v.totalReleaseSamples = std::max(1, static_cast<int>(sampleRate_ * 0.018));
     v.releaseSamples = v.totalReleaseSamples;
 
-    // 3. 演奏技法参数映射
     v.decay = profile_.baseDecay;
     v.alpha = profile_.loopAlpha;
     v.gain = profile_.outputGain;
@@ -136,13 +138,14 @@ void KarplusStrongInstrument::triggerStringNote(int midiNote, int durationSample
         v.decay = profile_.palmMuteDecay;
         v.alpha = profile_.palmMuteAlpha;
         v.remainingSamples = std::min(v.remainingSamples, static_cast<int>(sampleRate_ * 0.14));
-        v.gain = profile_.outputGain * 1.15f; // 闷音加一点拨片冲击力
+        v.gain = profile_.outputGain * 1.15f;
+        //闷音把高频和延音压短，音量稍微抬一点突出拨片颗粒感
     } else if (tech == Articulation::LetRing) {
         v.decay = profile_.letRingDecay;
         v.remainingSamples = std::max(v.remainingSamples, static_cast<int>(sampleRate_ * 1.8));
+        //延音把衰减放慢、时值拉长，适合分解和弦
     }
 
-    // 4. 用带拨片位置梳状滤波的噪声激发延迟线（消除生硬白噪声，模拟拨片离琴桥约 1/5 处拨弦）
     const size_t pickOffset = std::max<size_t>(1, initLen / 5);
     float smooth = 0.0f;
     const float exciteAlpha = (tech == Articulation::PalmMute) ? 0.35f : 0.72f;
@@ -150,15 +153,17 @@ void KarplusStrongInstrument::triggerStringNote(int midiNote, int durationSample
         const float raw = nextNoise();
         smooth += exciteAlpha * (raw - smooth);
         v.line[i] = smooth;
+        //先填一段平滑过的噪声当作拨弦瞬间的激发信号
     }
     for (size_t i = initLen; i > pickOffset; --i) {
         v.line[i - 1] -= 0.55f * v.line[i - 1 - pickOffset];
+        //减掉1/5处的延迟副本，模拟拨片在离琴桥1/5位置拨弦的听感
     }
-    // 去直流偏置
     float mean = 0.0f;
     for (size_t i = 0; i < initLen; ++i) mean += v.line[i];
     mean /= static_cast<float>(initLen);
     for (size_t i = 0; i < initLen; ++i) v.line[i] -= mean;
+    //把平均值减掉去掉直流偏置，免得后面进失真效果器偏心爆音
 }
 
 float KarplusStrongInstrument::renderSample() {
@@ -166,16 +171,15 @@ float KarplusStrongInstrument::renderSample() {
     for (auto& v : voices_) {
         if (!v.active) continue;
 
-        // 平滑更新可变小数延迟长度（滑音期间逐采样平滑缩短/拉长有效弦长）
         if (v.slideSamplesLeft > 0) {
             v.currentDelay += v.slideDelayStep;
             --v.slideSamplesLeft;
             if (v.slideSamplesLeft == 0) {
                 v.currentDelay = v.targetDelay;
             }
+            //滑音期间每算一个点就微调一点当前延迟长度
         }
 
-        // 固定写指针步进 + 可变小数读偏移，彻底避免跳格写回导致的杂音与跑调
         double readPos = static_cast<double>(v.writePos) - v.currentDelay;
         while (readPos < 0.0) {
             readPos += static_cast<double>(kMaxDelayLine);
@@ -184,17 +188,18 @@ float KarplusStrongInstrument::renderSample() {
         const size_t idx1 = (idx0 + 1) % kMaxDelayLine;
         const float frac = static_cast<float>(readPos - std::floor(readPos));
         const float current = v.line[idx0] * (1.0f - frac) + v.line[idx1] * frac;
+        //写指针老老实实逐格走，读指针按小数偏移线性插值，高把位音准准得多而且滑音没杂音
 
-        // Karplus-Strong 一阶阻尼低通反馈，严格按 writePos 顺序写回
         v.lpState = v.alpha * current + (1.0f - v.alpha) * v.lpState;
         const float nextVal = v.lpState * v.decay;
         v.line[v.writePos] = nextVal;
         v.writePos = (v.writePos + 1) % kMaxDelayLine;
         ++v.samplesRendered;
+        //过一遍低通再乘衰减系数写回延迟线，高频越振越暗就像真弦一样
 
-        // 轻量琴体低频温暖共振
         v.bodyLp += 0.06f * (current - v.bodyLp);
         float out = (current + profile_.bodyWarmth * v.bodyLp) * v.gain;
+        //掺一点低通分量补琴体共鸣
 
         if (!v.releasing) {
             if (--v.remainingSamples <= 0) {
@@ -207,6 +212,7 @@ float KarplusStrongInstrument::renderSample() {
             if (--v.releaseSamples <= 0) {
                 v.active = false;
             }
+            //音符结束阶段线性淡出，归零后回收复音
         }
 
         mix += out;
@@ -220,46 +226,43 @@ void KarplusStrongInstrument::reset() {
     }
 }
 
-// ============================================================================
-// Concrete String Instruments
-// ============================================================================
+/////////////木吉他、电吉他、贝斯参数配置
 
 AcousticGuitarInstrument::AcousticGuitarInstrument(uint32_t sampleRate)
     : KarplusStrongInstrument(sampleRate, StringToneProfile{
-          /*baseDecay*/ 0.9965f,
-          /*loopAlpha*/ 0.56f,
-          /*palmMuteDecay*/ 0.925f,
-          /*palmMuteAlpha*/ 0.22f,
-          /*letRingDecay*/ 0.9986f,
-          /*bodyWarmth*/ 0.22f,
-          /*outputGain*/ 0.72f
+          0.9965f,
+          0.56f,
+          0.925f,
+          0.22f,
+          0.9986f,
+          0.22f,
+          0.72f
       }) {}
 
 ElectricGuitarInstrument::ElectricGuitarInstrument(uint32_t sampleRate)
     : KarplusStrongInstrument(sampleRate, StringToneProfile{
-          /*baseDecay*/ 0.9972f,
-          /*loopAlpha*/ 0.64f,
-          /*palmMuteDecay*/ 0.915f,
-          /*palmMuteAlpha*/ 0.18f,
-          /*letRingDecay*/ 0.9988f,
-          /*bodyWarmth*/ 0.08f,
-          /*outputGain*/ 0.78f
+          0.9972f,
+          0.64f,
+          0.915f,
+          0.18f,
+          0.9988f,
+          0.08f,
+          0.78f
       }) {}
 
 ElectricBassInstrument::ElectricBassInstrument(uint32_t sampleRate)
     : KarplusStrongInstrument(sampleRate, StringToneProfile{
-          /*baseDecay*/ 0.9970f,
-          /*loopAlpha*/ 0.34f,
-          /*palmMuteDecay*/ 0.930f,
-          /*palmMuteAlpha*/ 0.14f,
-          /*letRingDecay*/ 0.9985f,
-          /*bodyWarmth*/ 0.30f,
-          /*outputGain*/ 0.58f // 浑厚但克制，不盖过电吉他
+          0.9970f,
+          0.34f,
+          0.930f,
+          0.14f,
+          0.9985f,
+          0.30f,
+          0.58f
       }) {}
+      //贝斯低频厚，音量压到0.58稳住下盘不盖过吉他
 
-// ============================================================================
-// DrumKitInstrument
-// ============================================================================
+////////////////真鼓采样器
 
 DrumKitInstrument::DrumKitInstrument(uint32_t sampleRate)
     : sampleRate_(std::max<uint32_t>(8000, sampleRate)) {
@@ -283,6 +286,7 @@ DrumKitInstrument::DrumKitInstrument(uint32_t sampleRate)
         const auto resolved = resolveAssetPath(item.relPath);
         if (!loadWavMonoFloat(resolved, buf, sampleRate_) || buf.empty()) {
             generateFallbackSample(item.piece, buf);
+            //万一真鼓wav文件丢了或者路径没找到，就用简易合成音兜底，不至于没声
         }
     }
 }
@@ -315,7 +319,6 @@ void DrumKitInstrument::generateFallbackSample(DrumPiece piece, std::vector<floa
 }
 
 void DrumKitInstrument::triggerDrumHit(DrumPiece piece, VelocityLevel vel) {
-    // 闭镲物理细节（Choke）：敲下闭镲时立即在 10ms 内截断所有正在发声的开镲
     if (piece == DrumPiece::ClosedHiHat) {
         const int chokeLen = std::max(1, static_cast<int>(sampleRate_ * 0.010));
         for (auto& v : voices_) {
@@ -323,6 +326,7 @@ void DrumKitInstrument::triggerDrumHit(DrumPiece piece, VelocityLevel vel) {
                 v.choking = true;
                 v.totalChokeSamples = chokeLen;
                 v.chokeSamplesLeft = chokeLen;
+                //踩下闭镲的时候，让正在响的开镲在10ms内刹停，模拟真实踩镲闭合
             }
         }
     }
@@ -341,6 +345,7 @@ void DrumKitInstrument::triggerDrumHit(DrumPiece piece, VelocityLevel vel) {
                 chosen = &v;
             }
         }
+        //16个鼓复音全满就抢占播得最久快播完的那个
     }
 
     chosen->active = true;
@@ -370,6 +375,7 @@ float DrumKitInstrument::renderSample() {
             if (--v.chokeSamplesLeft <= 0) {
                 v.active = false;
             }
+            //正在被闭镲截断的开镲在这里线性衰减到0
         }
         mix += s;
     }
@@ -382,9 +388,7 @@ void DrumKitInstrument::reset() {
     }
 }
 
-// ============================================================================
-// Factory
-// ============================================================================
+//////////乐器工厂
 
 std::unique_ptr<Instrument> createInstrument(InstrumentKind kind, uint32_t sampleRate) {
     switch (kind) {
@@ -400,4 +404,4 @@ std::unique_ptr<Instrument> createInstrument(InstrumentKind kind, uint32_t sampl
     return std::make_unique<ElectricGuitarInstrument>(sampleRate);
 }
 
-} // namespace tabgroove
+}

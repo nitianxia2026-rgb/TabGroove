@@ -15,34 +15,34 @@ struct Result {
     std::string message; // ok==false 时存放可直接弹窗展示的 UTF-8 中文错误说明
 };
 
-struct StringNoteData {
+struct StringNoteData {//品位+时值+演奏技巧->弦演奏单位
     int fret = -1;               // -1 表示该槽无音符；有效品位 0..24
     int durationSteps = 4;       // 持续槽数：1(十六分), 2(八分), 4(四分), 8(二分), 16(全)
     Articulation articulation = Articulation::Normal;
 };
 
-struct DrumHitData {
+struct DrumHitData {//器件+力度->鼓演奏单位
     DrumPiece piece = DrumPiece::Kick;
     VelocityLevel velocity = VelocityLevel::Normal;
 };
 
-struct StringMeasureData {
+struct StringMeasureData {//某小节的刻画->6弦*16位置定大小二维数组
     // 维度固定为 notes[stringIdx][slotIdx]
-    // stringIdx: 0 为最顶上第 1 弦(最高音), stringCount-1 为最底下最低音弦
-    // slotIdx:   0 .. slotsPerBar-1 (4/4拍为16, 3/4拍为12)
+    // stringIdx: 0 为最顶上第 1 弦(最高音), stringCount（总弦数）-1=5 为最底下最低音弦
+    // slotIdx:   0 .. slotsPerBar（总格数）-1 (4/4拍为16, 3/4拍为12)
     std::vector<std::vector<StringNoteData>> notes;
 };
 
-struct DrumMeasureData {
+struct DrumMeasureData {//某小节的刻画->16位置*变长口袋的变长数组（按位置展开的锯齿形）
     // 维度固定为 slotHits[slotIdx]，存放该槽同时敲击的所有鼓件（同槽闭镲与开镲自动互斥）
     std::vector<std::vector<DrumHitData>> slotHits;
 };
 
 struct TrackSnapshot {
-    std::string name;
-    InstrumentKind kind = InstrumentKind::ElectricGuitar;
+    std::string name;//音轨名称
+    InstrumentKind kind = InstrumentKind::ElectricGuitar;//乐器类型
     int stringCount = 6;                 // 吉他=6, 贝斯=4, 爵士鼓=0
-    std::vector<int> tuningMidi;         // 长度=stringCount，从 0(1弦) 到 stringCount-1
+    std::vector<int> tuningMidi;         // 存放每根弦空弦音高。长度=stringCount，从 0(1弦) 到 stringCount-1
     float volume = 0.8f;                 // 0.0f .. 1.0f
     bool muted = false;
     bool soloed = false;
@@ -50,7 +50,7 @@ struct TrackSnapshot {
     bool delayEnabled = false;
     bool lowPassEnabled = false;
 
-    std::vector<StringMeasureData> stringMeasures; // kind != DrumKit 时有效，长度=measureCount
+    std::vector<StringMeasureData> stringMeasures; // 这个轨道的整个谱子快照，由小节构成一维数组。kind != DrumKit 时有效，长度=measureCount
     std::vector<DrumMeasureData>   drumMeasures;   // kind == DrumKit 时有效，长度=measureCount
 };
 

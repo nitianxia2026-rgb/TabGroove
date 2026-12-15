@@ -27,6 +27,7 @@
 #define MA_NO_NODE_GRAPH
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
+//只启用最基础的声卡播放功能，把编解码和节点图关掉编译快很多
 
 #if defined(__clang__)
 #pragma clang diagnostic pop
@@ -58,6 +59,7 @@ float panForTrack(InstrumentKind kind, size_t trackIndex) {
         return 0.0f;
     }
     return (trackIndex % 2 == 0) ? -0.18f : 0.18f;
+    //贝斯和鼓放中间，吉他稍微往左右错开一点听起来更宽
 }
 
 void syncEffectChainFlags(std::vector<std::unique_ptr<AudioEffect>>& effects,
@@ -71,12 +73,14 @@ void syncEffectChainFlags(std::vector<std::unique_ptr<AudioEffect>>& effects,
     }
 }
 
-} // namespace
+}
 
 struct AudioEngine::DeviceHolder {
     ma_device device{};
     bool initialized = false;
 };
+
+//////////节拍器发声
 
 void AudioEngine::MetronomeVoice::trigger(bool accent, uint32_t sampleRate) {
     const double sr = static_cast<double>(std::max<uint32_t>(8000, sampleRate));
@@ -84,9 +88,9 @@ void AudioEngine::MetronomeVoice::trigger(bool accent, uint32_t sampleRate) {
     phase = 0.0;
     phaseInc = kTwoPi * freq / sr;
     amp = accent ? 0.55f : 0.34f;
-    // 强拍约 28ms 衰减，弱拍约 20ms 衰减，清脆干爽不拖泥带水
     const double decayMs = accent ? 28.0 : 20.0;
     decay = static_cast<float>(std::exp(-4.5 / (decayMs * 0.001 * sr)));
+    //小节第一拍音高高一点、响一点，其余拍轻一点，衰减都很短听着干脆
     active = true;
 }
 
@@ -105,43 +109,49 @@ float AudioEngine::MetronomeVoice::renderSample() {
     return out;
 }
 
+/////////////引擎构造与析构
+
 AudioEngine::AudioEngine(uint32_t sampleRate)
     : sampleRate_(std::max<uint32_t>(8000, sampleRate)),
       device_(std::make_unique<DeviceHolder>()) {
-    // 预分配 4 类即时试听乐器与电吉他试听效果链，确保音频回调期零堆分配
     previewInstruments_[0] = createInstrument(InstrumentKind::AcousticGuitar, sampleRate_);
     previewInstruments_[1] = createInstrument(InstrumentKind::ElectricGuitar, sampleRate_);
     previewInstruments_[2] = createInstrument(InstrumentKind::ElectricBass, sampleRate_);
     previewInstruments_[3] = createInstrument(InstrumentKind::DrumKit, sampleRate_);
     previewGuitarEffects_ = createDefaultEffectChain(sampleRate_);
+    //先把4种试听乐器和电吉他效果链建好，后面点谱面就能直接响
 
     ma_device_config config = ma_device_config_init(ma_device_type_playback);
     config.playback.format = ma_format_f32;
     config.playback.channels = 2;
     config.sampleRate = sampleRate_;
     config.pUserData = this;
-    config.dataCallback = [](ma_device* pDevice, void* pOutput, const void* /*pInput*/, ma_uint32 frameCount) {
+    config.dataCallback = [](ma_device* pDevice, void* pOutput, const void*, ma_uint32 frameCount) {
         auto* engine = static_cast<AudioEngine*>(pDevice->pUserData);
         if (!engine || !pOutput) return;
         engine->renderBlock(static_cast<float*>(pOutput), static_cast<uint32_t>(frameCount));
+        //声卡每隔几毫秒就会来调一次这个lambda要音频数据
     };
 
     if (ma_device_init(nullptr, &config, &device_->device) == MA_SUCCESS) {
         device_->initialized = true;
         if (ma_device_start(&device_->device) == MA_SUCCESS) {
             deviceReady_ = true;
+            //如果机器没插声卡或者权限受限，deviceReady保持false，程序照样能跑不崩
         }
     }
 }
 
 AudioEngine::~AudioEngine() {
-    // 必须最先停止并销毁 miniaudio 声卡线程，确保回调彻底退出后再释放成员资源
     if (device_ && device_->initialized) {
         ma_device_uninit(&device_->device);
+        //析构时必须先把声卡线程彻底停掉，再让后面的成员析构，不然回调会访问野指针
         device_->initialized = false;
         deviceReady_ = false;
     }
 }
+
+//////////快照同步与播放控制
 
 std::unique_ptr<AudioEngine::RigSet> AudioEngine::buildRigSet(const SongSnapshot& snapshot) const {
     auto rigs = std::make_unique<RigSet>();
@@ -178,7 +188,6 @@ bool AudioEngine::rigMatchesSnapshot(const RigSet* rigs, const SongSnapshot& sna
 void AudioEngine::updateSnapshot(std::shared_ptr<const SongSnapshot> snapshot) {
     if (!snapshot) return;
 
-    // 先检查是否需要重建轨道发声体：若需要，在锁外（主线程）完成全部堆分配与 WAV 读取
     bool needsRebuild = false;
     {
         std::lock_guard<std::mutex> lock(audioMutex_);
@@ -188,9 +197,9 @@ void AudioEngine::updateSnapshot(std::shared_ptr<const SongSnapshot> snapshot) {
     std::unique_ptr<RigSet> newRig;
     if (needsRebuild) {
         newRig = buildRigSet(*snapshot);
+        //轨道变了才重建发声体，而且在锁外的主线程建好，不卡音频线程也不重复读鼓wav
     }
 
-    // 在锁内仅做 O(1) 指针交换，旧对象移出到主线程局部变量，在锁外析构
     std::shared_ptr<const SongSnapshot> oldSnapshot;
     std::unique_ptr<RigSet> oldRig;
     {
@@ -201,6 +210,7 @@ void AudioEngine::updateSnapshot(std::shared_ptr<const SongSnapshot> snapshot) {
             oldRig = std::move(rigSet_);
             rigSet_ = std::move(newRig);
         }
+        //锁里只做指针交换，旧对象移到外面的局部变量，出了大括号在主线程安全析构
 
         const int slotsPerBar = std::max(1, activeSnapshot_->slotsPerBar);
         const double totalSlots = static_cast<double>(std::max(1, activeSnapshot_->measureCount) * slotsPerBar);
@@ -250,6 +260,7 @@ void AudioEngine::seek(int measureIdx, int slotIdx) {
     const int s = std::clamp(slotIdx, 0, maxSlot);
     currentSlotPos_ = static_cast<double>(m * activeSnapshot_->slotsPerBar + s);
     lastTriggeredSlot_ = static_cast<int>(currentSlotPos_) - 1;
+    //把上次触发槽位设成当前槽位减1，确保跳转过去这一拍的音符能马上响
     resetAllVoicesLocked();
     publishPlayheadLocked();
 }
@@ -258,7 +269,8 @@ void AudioEngine::previewStringNote(InstrumentKind kind, int midiNote, Articulat
                                     bool overdrive, bool delay, bool lowPass) {
     std::lock_guard<std::mutex> lock(audioMutex_);
     if (previewCount_ >= kPreviewQueueCapacity) {
-        return; // 队列满时安全丢弃，绝不分配内存
+        return;
+        //试听队列满了就直接丢掉，不动态扩容
     }
     PreviewEvent ev;
     ev.isDrum = false;
@@ -334,15 +346,17 @@ void AudioEngine::publishPlayheadLocked() {
     atomicProgress_.store(static_cast<float>(clampedPos - std::floor(clampedPos)), std::memory_order_relaxed);
 }
 
+////////////////实时混音主循环
+
 void AudioEngine::triggerSlotLocked(const SongSnapshot& song, int globalSlot, double samplesPerSlot) {
     if (!rigSet_) return;
     const int slotsPerBar = std::max(1, song.slotsPerBar);
     const int measureIdx = globalSlot / slotsPerBar;
     const int slotIdx = globalSlot % slotsPerBar;
 
-    // 节拍器：每 4 个十六分槽为 1 拍，小节首拍(slotIdx == 0)发强拍高音，其余拍发弱拍低音
     if (song.metronomeEnabled && (slotIdx % 4 == 0)) {
         metronome_.trigger(slotIdx == 0, sampleRate_);
+        //每4个十六分槽是一拍，第0槽是强拍，其余是弱拍
     }
 
     const size_t trackCount = std::min(song.tracks.size(), rigSet_->tracks.size());
@@ -383,14 +397,13 @@ void AudioEngine::triggerSlotLocked(const SongSnapshot& song, int globalSlot, do
 }
 
 void AudioEngine::renderBlock(float* outInterleavedStereo, uint32_t frameCount) {
-    // 实时音频线程铁律：仅尝试非阻塞加锁，若主线程正在纳秒级交换指针则直接输出静音，绝不卡死声卡
     std::unique_lock<std::mutex> lock(audioMutex_, std::try_to_lock);
     if (!lock.owns_lock()) {
         std::memset(outInterleavedStereo, 0, static_cast<size_t>(frameCount) * 2 * sizeof(float));
         return;
+        //万一主线程正好在换指针，直接吐一段静音过去，绝不能死等卡住声卡
     }
 
-    // 1. 消费固定环形队列中的单音即时试听事件（零堆分配）
     while (previewCount_ > 0) {
         const PreviewEvent ev = previewQueue_[previewReadIdx_];
         previewReadIdx_ = (previewReadIdx_ + 1) % kPreviewQueueCapacity;
@@ -410,6 +423,7 @@ void AudioEngine::renderBlock(float* outInterleavedStereo, uint32_t frameCount) 
                 syncEffectChainFlags(previewGuitarEffects_, ev.overdrive, ev.delay, ev.lowPass);
             }
         }
+        //先把环形队列里的单音试听请求消费完
     }
 
     const SongSnapshot* song = activeSnapshot_.get();
@@ -436,7 +450,6 @@ void AudioEngine::renderBlock(float* outInterleavedStereo, uint32_t frameCount) 
         totalSlots = std::max(1, song->measureCount * std::max(1, song->slotsPerBar));
     }
 
-    // 2. 逐采样点混音主循环（严格零分配）
     for (uint32_t frame = 0; frame < frameCount; ++frame) {
         float mixL = 0.0f;
         float mixR = 0.0f;
@@ -472,10 +485,10 @@ void AudioEngine::renderBlock(float* outInterleavedStereo, uint32_t frameCount) 
                 isPlaying_ = false;
                 currentSlotPos_ = 0.0;
                 lastTriggeredSlot_ = -1;
+                //播完最后一小节自动停住归零
             }
         }
 
-        // 叠加单音即时试听池（暂停/停止状态下照常发声）
         float previewMix = 0.0f;
         for (size_t pi = 0; pi < previewInstruments_.size(); ++pi) {
             if (!previewInstruments_[pi]) continue;
@@ -489,12 +502,13 @@ void AudioEngine::renderBlock(float* outInterleavedStereo, uint32_t frameCount) 
         }
         mixL += previewMix * 0.707f;
         mixR += previewMix * 0.707f;
+        //把单音试听混进来，所以停着播的时候点谱面也会响
 
-        // Fail-soft 防炸麦门禁：NaN/Inf 立即归零 + tanh 软限幅
         if (!std::isfinite(mixL)) mixL = 0.0f;
         if (!std::isfinite(mixR)) mixR = 0.0f;
         outInterleavedStereo[frame * 2]     = std::tanh(mixL * 0.92f);
         outInterleavedStereo[frame * 2 + 1] = std::tanh(mixR * 0.92f);
+        //防异常值和软限幅，免得声音叠太大炸麦
     }
 
     if (song) {
@@ -502,4 +516,4 @@ void AudioEngine::renderBlock(float* outInterleavedStereo, uint32_t frameCount) 
     }
 }
 
-} // namespace tabgroove
+}

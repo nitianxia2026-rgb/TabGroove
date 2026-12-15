@@ -13,8 +13,8 @@
 
 namespace tabgroove {
 
-// 实时音频混音引擎（封装 miniaudio 后端，负责后台回调混音、节拍器、即时试听与精确采样播放头）
 class AudioEngine {
+//实时音频引擎，底层包着miniaudio声卡回调，管播音、节拍器、单音试听和播放头
 public:
     explicit AudioEngine(uint32_t sampleRate = 44100);
     ~AudioEngine();
@@ -22,28 +22,26 @@ public:
     AudioEngine(const AudioEngine&) = delete;
     AudioEngine& operator=(const AudioEngine&) = delete;
 
-    // 同步最新曲谱快照（仅在轨道结构变化时在主线程重建发声体，绝不在音频线程分配内存）
     void updateSnapshot(std::shared_ptr<const SongSnapshot> snapshot);
+    //主线程把最新曲谱快照同步进来，只有轨道数量或类型变了才重建发声体
 
-    // 播放控制
     void play();
     void pause();
     void stop();
     void seek(int measureIdx, int slotIdx);
 
-    // 实时单音试听（暂停/停止状态下同样即时发声）
     void previewStringNote(InstrumentKind kind, int midiNote, Articulation tech, int stringIdx,
                            bool overdrive, bool delay, bool lowPass);
     void previewDrumHit(DrumPiece piece, VelocityLevel vel);
+    //单音试听接口，暂停或停止状态下点谱面一样立刻出声
 
-    // 无锁读取精确采样播放头状态（供 UI 定时轮询刷新红线）
     PlayheadState getPlayhead() const;
+    //无锁读播放头位置，ui定时器每30ms来问一次画红线
 
-    // 查询底层声卡是否成功打开（无声卡环境下自动 fail-soft 降级）
     bool isDeviceReady() const { return deviceReady_; }
 
-    // 离线/单测专用：按实时音频回调路径渲染指定帧数，用于确定性验证实时混音与播放头推进
     void renderFramesForTest(float* outInterleavedStereo, uint32_t frameCount);
+    //专门给命令行测试用的，直接跑一遍音频回调逻辑检查波形和播放头
 
 private:
     struct TrackRig {
@@ -85,7 +83,8 @@ private:
 
     static constexpr size_t kPreviewQueueCapacity = 32;
 
-    struct DeviceHolder; // 隐藏 miniaudio ma_device 细节，避免污染头文件
+    struct DeviceHolder;
+    //把miniaudio的ma_device藏在cpp里，省得头文件被污染
 
     std::unique_ptr<RigSet> buildRigSet(const SongSnapshot& snapshot) const;
     bool rigMatchesSnapshot(const RigSet* rigs, const SongSnapshot& snapshot) const;
@@ -98,30 +97,29 @@ private:
     bool deviceReady_ = false;
     std::unique_ptr<DeviceHolder> device_;
 
-    // 音频回调与控制面的轻量同步互斥量（音频回调内仅使用 try_to_lock，绝不阻塞声卡线程）
     mutable std::mutex audioMutex_;
+    //控制面和音频回调共用的锁，音频线程里只用try_to_lock，拿不到就静音绝不卡声卡
     std::shared_ptr<const SongSnapshot> activeSnapshot_;
     std::unique_ptr<RigSet> rigSet_;
 
-    // 预分配的单音即时试听池（木吉他 / 电吉他 / 电贝斯 / 真鼓 + 电吉他效果链）
     std::array<std::unique_ptr<Instrument>, 4> previewInstruments_{};
     std::vector<std::unique_ptr<AudioEffect>> previewGuitarEffects_;
     std::array<PreviewEvent, kPreviewQueueCapacity> previewQueue_{};
+    //提前建好的单音试听池和固定大小环形队列，播音的时候不用动态扩容
     size_t previewReadIdx_ = 0;
     size_t previewWriteIdx_ = 0;
     size_t previewCount_ = 0;
 
-    // 播放状态与精确采样时钟（均受 audioMutex_ 保护）
     bool isPlaying_ = false;
     double currentSlotPos_ = 0.0;
     int lastTriggeredSlot_ = -1;
     MetronomeVoice metronome_;
 
-    // 无锁原子播放头镜像（供 UI 线程随时零锁读取）
     std::atomic<bool> atomicPlaying_{false};
     std::atomic<int> atomicMeasure_{0};
     std::atomic<int> atomicSlot_{0};
     std::atomic<float> atomicProgress_{0.0f};
+    //播放头的原子镜像，给ui线程直接读，省去加锁
 };
 
-} // namespace tabgroove
+}

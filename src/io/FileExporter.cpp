@@ -23,13 +23,15 @@ struct OfflineTrackRig {
 
 float panForTrack(InstrumentKind kind, size_t trackIndex) {
     if (kind == InstrumentKind::ElectricBass || kind == InstrumentKind::DrumKit) {
-        return 0.0f; // 贝斯和鼓居中，稳住下盘
+        return 0.0f;
     }
-    // 吉他轻微左右分布，让多轨混音更有空间感
     return (trackIndex % 2 == 0) ? -0.18f : 0.18f;
+    //贝斯和鼓居中，多把吉他稍微往左右错开一点
 }
 
-} // namespace
+}
+
+////////////离线渲染整首歌
 
 std::vector<float> renderSongToStereoPcm(const SongSnapshot& song, uint32_t sampleRate) {
     const uint32_t sr = std::max<uint32_t>(8000, sampleRate);
@@ -38,13 +40,13 @@ std::vector<float> renderSongToStereoPcm(const SongSnapshot& song, uint32_t samp
     const int measureCount = std::max(1, song.measureCount);
     const int totalSlots = measureCount * slotsPerBar;
 
-    // 1 拍 = 4 个十六分音符槽 -> 每槽秒数 = 60 / (bpm * 4) = 15 / bpm
     const double samplesPerSlot = (15.0 / static_cast<double>(bpm)) * static_cast<double>(sr);
+    //一拍4个十六分槽，所以每槽秒数是60/(bpm*4)也就是15/bpm
     const size_t bodyFrames = static_cast<size_t>(std::ceil(samplesPerSlot * totalSlots));
-    const size_t tailFrames = static_cast<size_t>(sr); // 曲末保留 1.0 秒自然延音尾音
+    const size_t tailFrames = static_cast<size_t>(sr);
+    //结尾多留1秒让最后一下镲片和延音自然散完
     const size_t totalFrames = bodyFrames + tailFrames;
 
-    // Solo 优先于 Mute：只要任意轨开启 Solo，仅 Solo 轨发声
     bool anySolo = false;
     for (const auto& t : song.tracks) {
         if (t.soloed) {
@@ -52,6 +54,7 @@ std::vector<float> renderSongToStereoPcm(const SongSnapshot& song, uint32_t samp
             break;
         }
     }
+    //只要有任意一条轨开了独奏，就只放开了独奏的轨，独奏优先级高于静音
 
     std::vector<OfflineTrackRig> rigs;
     rigs.reserve(song.tracks.size());
@@ -67,10 +70,11 @@ std::vector<float> renderSongToStereoPcm(const SongSnapshot& song, uint32_t samp
                 case EffectKind::LowPass:   fx->setEnabled(t.lowPassEnabled); break;
             }
         }
-        const float pan = panForTrack(t.kind, i); // -1..+1
+        const float pan = panForTrack(t.kind, i);
         const float angle = (pan + 1.0f) * 0.25f * 3.14159265358979323846f;
         rig.panL = std::cos(angle);
         rig.panR = std::sin(angle);
+        //等功率声像，左右声道平方和始终是1，不会偏一边声音变小
         rig.audible = anySolo ? t.soloed : !t.muted;
         rig.volume = std::clamp(t.volume, 0.0f, 1.0f);
         rigs.push_back(std::move(rig));
@@ -80,7 +84,6 @@ std::vector<float> renderSongToStereoPcm(const SongSnapshot& song, uint32_t samp
     int nextSlot = 0;
 
     for (size_t frame = 0; frame < totalFrames; ++frame) {
-        // 检查是否到达下一个时间槽触发点
         while (nextSlot < totalSlots &&
                static_cast<double>(frame) >= static_cast<double>(nextSlot) * samplesPerSlot) {
             const int measureIdx = nextSlot / slotsPerBar;
@@ -111,6 +114,7 @@ std::vector<float> renderSongToStereoPcm(const SongSnapshot& song, uint32_t samp
                                 const auto& n = row[static_cast<size_t>(slotIdx)];
                                 if (n.fret >= 0) {
                                     const int midi = t.tuningMidi[static_cast<size_t>(sIdx)] + n.fret;
+                                    //音高就是空弦音加上按的品位
                                     const int durSamples = static_cast<int>(
                                         std::max(1, n.durationSteps) * samplesPerSlot);
                                     rig.instrument->triggerStringNote(midi, durSamples, n.articulation, sIdx);
@@ -123,7 +127,6 @@ std::vector<float> renderSongToStereoPcm(const SongSnapshot& song, uint32_t samp
             ++nextSlot;
         }
 
-        // 逐轨采样 + 经过多态效果链 + 声像混音
         float mixL = 0.0f;
         float mixR = 0.0f;
         for (auto& rig : rigs) {
@@ -137,15 +140,17 @@ std::vector<float> renderSongToStereoPcm(const SongSnapshot& song, uint32_t samp
             mixR += sample * rig.panR;
         }
 
-        // Fail-soft：防御 NaN/Inf 并通过 tanh 软限幅防止数字爆音
         if (!std::isfinite(mixL)) mixL = 0.0f;
         if (!std::isfinite(mixR)) mixR = 0.0f;
         interleaved[frame * 2]     = std::tanh(mixL * 0.92f);
         interleaved[frame * 2 + 1] = std::tanh(mixR * 0.92f);
+        //防异常值和软限幅，避免多轨叠加过载爆音
     }
 
     return interleaved;
 }
+
+/////////////导出wav文件
 
 Result exportSongToWav(const SongSnapshot& song, const std::string& utf8Path, uint32_t sampleRate) {
     std::ofstream out(toFsPath(utf8Path), std::ios::binary);
@@ -171,7 +176,7 @@ Result exportSongToWav(const SongSnapshot& song, const std::string& utf8Path, ui
     writeU32(riffSize);
     out.write("WAVEfmt ", 8);
     writeU32(16);
-    writeU16(1); // PCM
+    writeU16(1);
     writeU16(channels);
     writeU32(sr);
     writeU32(byteRate);
@@ -179,11 +184,13 @@ Result exportSongToWav(const SongSnapshot& song, const std::string& utf8Path, ui
     writeU16(bitsPerSample);
     out.write("data", 4);
     writeU32(dataBytes);
+    //拼出标准的44字节wav文件头，格式1代表未压缩pcm
 
     std::vector<int16_t> s16(pcm.size());
     for (size_t i = 0; i < pcm.size(); ++i) {
         const float clamped = std::clamp(pcm[i], -1.0f, 1.0f);
         s16[i] = static_cast<int16_t>(std::lrint(clamped * 32767.0f));
+        //浮点缩放到16位有符号整数
     }
     out.write(reinterpret_cast<const char*>(s16.data()),
               static_cast<std::streamsize>(s16.size() * sizeof(int16_t)));
@@ -194,17 +201,21 @@ Result exportSongToWav(const SongSnapshot& song, const std::string& utf8Path, ui
     return {true, ""};
 }
 
+///////////////导出midi文件
+
 namespace {
 
 struct MidiEvent {
     uint32_t tick = 0;
-    uint8_t order = 0; // 0 = NoteOff, 1 = Meta/CC/Program, 2 = NoteOn（同 tick 先灭后亮）
+    uint8_t order = 0;
+    //同tick下先排关音再排开音，防止同音连续触发被吞掉
     std::vector<uint8_t> bytes;
 };
 
 void appendBe16(std::vector<uint8_t>& buf, uint16_t v) {
     buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
     buf.push_back(static_cast<uint8_t>(v & 0xFF));
+    //midi规定大端序，高字节写前面
 }
 
 void appendBe32(std::vector<uint8_t>& buf, uint32_t v) {
@@ -224,6 +235,7 @@ void appendVlq(std::vector<uint8_t>& buf, uint32_t value) {
     for (int i = count - 1; i >= 0; --i) {
         buf.push_back(tmp[i]);
     }
+    //midi变长整数编码，用来写两个事件之间的时间差
 }
 
 void appendMetaText(std::vector<uint8_t>& trackData, uint8_t metaType, const std::string& text) {
@@ -245,26 +257,28 @@ void writeTrackChunk(std::ofstream& out, const std::vector<uint8_t>& trackData) 
 
 uint8_t gmProgramForTrack(const TrackSnapshot& track) {
     switch (track.kind) {
-        case InstrumentKind::AcousticGuitar: return 25; // Acoustic Guitar (steel)
-        case InstrumentKind::ElectricGuitar: return track.overdriveEnabled ? 29 : 27; // Overdriven / Clean
-        case InstrumentKind::ElectricBass:   return 33; // Electric Bass (finger)
+        case InstrumentKind::AcousticGuitar: return 25;
+        case InstrumentKind::ElectricGuitar: return track.overdriveEnabled ? 29 : 27;
+        case InstrumentKind::ElectricBass:   return 33;
         case InstrumentKind::DrumKit:        return 0;
     }
     return 27;
+    //对应gm音色表：25钢弦木吉他、29过载电吉他、27清音电吉他、33指弹贝斯
 }
 
 uint8_t gmDrumPitch(DrumPiece piece) {
     switch (piece) {
-        case DrumPiece::Kick:        return 36; // Bass Drum 1
-        case DrumPiece::Snare:       return 38; // Acoustic Snare
-        case DrumPiece::ClosedHiHat: return 42; // Closed Hi-Hat
-        case DrumPiece::FloorTom:    return 43; // High Floor Tom
-        case DrumPiece::OpenHiHat:   return 46; // Open Hi-Hat
-        case DrumPiece::HighTom:     return 48; // Hi-Mid Tom
-        case DrumPiece::Crash:       return 49; // Crash Cymbal 1
-        case DrumPiece::Ride:        return 51; // Ride Cymbal 1
+        case DrumPiece::Kick:        return 36;
+        case DrumPiece::Snare:       return 38;
+        case DrumPiece::ClosedHiHat: return 42;
+        case DrumPiece::FloorTom:    return 43;
+        case DrumPiece::OpenHiHat:   return 46;
+        case DrumPiece::HighTom:     return 48;
+        case DrumPiece::Crash:       return 49;
+        case DrumPiece::Ride:        return 51;
     }
     return 36;
+    //按gm打击乐标准映射键位，这样Guitar Pro打开才能自动认出每个鼓件
 }
 
 uint8_t drumVelocityToMidi(VelocityLevel vel) {
@@ -276,7 +290,7 @@ uint8_t drumVelocityToMidi(VelocityLevel vel) {
     return 95;
 }
 
-} // namespace
+}
 
 Result exportSongToMidi(const SongSnapshot& song, const std::string& utf8Path) {
     std::ofstream out(toFsPath(utf8Path), std::ios::binary);
@@ -285,20 +299,20 @@ Result exportSongToMidi(const SongSnapshot& song, const std::string& utf8Path) {
     }
 
     constexpr uint16_t kPpq = 480;
-    constexpr uint32_t kTicksPerSlot = kPpq / 4; // 1 十六分槽 = 120 ticks
+    constexpr uint32_t kTicksPerSlot = kPpq / 4;
+    //一拍480tick，一个十六分音符槽正好120tick
     const uint16_t numTracks = static_cast<uint16_t>(1 + song.tracks.size());
 
-    // 1. 写入 SMF Format 1 文件头 (MThd)
     std::vector<uint8_t> header;
     header.insert(header.end(), {'M', 'T', 'h', 'd'});
     appendBe32(header, 6);
-    appendBe16(header, 1);         // Format 1（多轨同步）
-    appendBe16(header, numTracks); // 1 条 Tempo Meta 轨 + N 条乐器轨
-    appendBe16(header, kPpq);      // 480 PPQ
+    appendBe16(header, 1);
+    appendBe16(header, numTracks);
+    appendBe16(header, kPpq);
     out.write(reinterpret_cast<const char*>(header.data()),
               static_cast<std::streamsize>(header.size()));
+    //写midi头，format 1表示多轨同步，总轨数是1条速度和拍号轨加N条乐器轨
 
-    // 2. Track 0：全局曲名、拍号与速度 Meta 轨
     {
         std::vector<uint8_t> metaTrack;
         appendMetaText(metaTrack, 0x03, song.title);
@@ -316,18 +330,18 @@ Result exportSongToMidi(const SongSnapshot& song, const std::string& utf8Path) {
         metaTrack.push_back(static_cast<uint8_t>((usPerQuarter >> 16) & 0xFF));
         metaTrack.push_back(static_cast<uint8_t>((usPerQuarter >> 8) & 0xFF));
         metaTrack.push_back(static_cast<uint8_t>(usPerQuarter & 0xFF));
+        //第0轨专门放曲名、拍号和速度
 
-        // End of Track
         metaTrack.insert(metaTrack.end(), {0x00, 0xFF, 0x2F, 0x00});
         writeTrackChunk(out, metaTrack);
     }
 
-    // 3. Track 1..N：按乐器分配 GM 通道（鼓固定 10 通道 = index 9，其余跳过 9）
     uint8_t nextMelodicChannel = 0;
     const int slotsPerBar = std::max(1, song.slotsPerBar);
 
     for (const auto& t : song.tracks) {
         uint8_t ch = 9;
+        //鼓轨固定分配到下标9也就是第10通道，其他乐器跳过9号通道
         if (t.kind != InstrumentKind::DrumKit) {
             if (nextMelodicChannel == 9) ++nextMelodicChannel;
             ch = static_cast<uint8_t>(nextMelodicChannel % 16);
@@ -348,7 +362,7 @@ Result exportSongToMidi(const SongSnapshot& song, const std::string& utf8Path) {
             std::clamp(static_cast<int>(std::lrint(t.volume * 127.0f)), 0, 127));
         appendVlq(trackData, 0);
         trackData.push_back(static_cast<uint8_t>(0xB0 | ch));
-        trackData.push_back(0x07); // CC7 Channel Volume
+        trackData.push_back(0x07);
         trackData.push_back(volCc);
 
         std::vector<MidiEvent> events;
@@ -383,6 +397,7 @@ Result exportSongToMidi(const SongSnapshot& song, const std::string& utf8Path) {
                         if (n.articulation == Articulation::PalmMute) {
                             durTicks = std::max<uint32_t>(30, durTicks / 2);
                             vel = 84;
+                            //闷音把midi时值砍半、力度调轻一点
                         } else if (n.articulation == Articulation::Slide) {
                             vel = 106;
                         }
@@ -404,6 +419,7 @@ Result exportSongToMidi(const SongSnapshot& song, const std::string& utf8Path) {
             appendVlq(trackData, delta);
             trackData.insert(trackData.end(), ev.bytes.begin(), ev.bytes.end());
             prevTick = ev.tick;
+            //排序完把绝对tick转成相邻事件的相对时间差写进轨道
         }
 
         trackData.insert(trackData.end(), {0x00, 0xFF, 0x2F, 0x00});
@@ -416,4 +432,4 @@ Result exportSongToMidi(const SongSnapshot& song, const std::string& utf8Path) {
     return {true, ""};
 }
 
-} // namespace tabgroove
+}

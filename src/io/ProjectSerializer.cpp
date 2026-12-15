@@ -13,6 +13,8 @@ namespace {
 
 using json = nlohmann::json;
 
+//////////枚举和字符串互转，方便存成一眼能看懂的json
+
 std::string kindToString(InstrumentKind kind) {
     switch (kind) {
         case InstrumentKind::AcousticGuitar: return "AcousticGuitar";
@@ -89,7 +91,9 @@ VelocityLevel stringToVelocity(const std::string& s) {
     return VelocityLevel::Normal;
 }
 
-} // namespace
+}
+
+////////////保存工程为json
 
 Result saveProjectToJson(const SongSnapshot& song, const std::string& utf8Path) {
     try {
@@ -147,6 +151,7 @@ Result saveProjectToJson(const SongSnapshot& song, const std::string& utf8Path) 
                                     {"duration", n.durationSteps},
                                     {"articulation", articulationToString(n.articulation)}
                                 });
+                                //只存有音符的格子，空格不写进json，文件小很多也干净
                             }
                         }
                     }
@@ -163,6 +168,7 @@ Result saveProjectToJson(const SongSnapshot& song, const std::string& utf8Path) 
             return {false, "无法写入工程文件，请检查路径与权限：" + utf8Path};
         }
         out << root.dump(2) << '\n';
+        //缩进2格输出，人工打开也方便看
         if (!out.good()) {
             return {false, "写入工程文件时发生磁盘错误：" + utf8Path};
         }
@@ -171,6 +177,8 @@ Result saveProjectToJson(const SongSnapshot& song, const std::string& utf8Path) 
         return {false, std::string("工程序列化失败：") + e.what()};
     }
 }
+
+///////////////从json读取工程
 
 Result loadProjectFromJson(const std::string& utf8Path, SongModel& outSong) {
     std::ifstream in(toFsPath(utf8Path), std::ios::binary);
@@ -196,6 +204,7 @@ Result loadProjectFromJson(const std::string& utf8Path, SongModel& outSong) {
         parsed.slotsPerBar = parsed.beatsPerBar * 4;
         parsed.measureCount = std::clamp(root.value("measureCount", 4), 1, 256);
         parsed.metronomeEnabled = root.value("metronomeEnabled", false);
+        //全部字段都带默认值和范围限制，少字段也不会崩
 
         for (const auto& tj : root["tracks"]) {
             if (!tj.is_object()) continue;
@@ -266,10 +275,11 @@ Result loadProjectFromJson(const std::string& utf8Path, SongModel& outSong) {
         }
 
         outSong = std::move(parsed);
+        //全部解析成功后再move给外部，中途失败不会破坏当前正在编辑的工程
         return {true, ""};
     } catch (const std::exception& e) {
         return {false, std::string("工程文件 JSON 解析失败：") + e.what()};
     }
 }
 
-} // namespace tabgroove
+}

@@ -9,45 +9,48 @@
 
 namespace tabgroove {
 
-// 乐器发声抽象基类：所有合成器与采样器统一通过此多态接口接入离线渲染和实时引擎
 class Instrument {
+//所有发声乐器的基类，离线导出和实时播音都靠这个统一接口取声音
 public:
     virtual ~Instrument() = default;
 
     virtual InstrumentKind kind() const = 0;
 
-    // 触发弦乐音符（默认空实现，由弦乐子类覆写）
     virtual void triggerStringNote(int midiNote, int durationSamples,
                                    Articulation tech, int stringIdx) {
         (void)midiNote;
         (void)durationSamples;
         (void)tech;
         (void)stringIdx;
+        //默认空实现，弦乐子类自己去重写
     }
 
-    // 触发鼓件打击（默认空实现，由鼓组子类覆写）
     virtual void triggerDrumHit(DrumPiece piece, VelocityLevel vel) {
         (void)piece;
         (void)vel;
+        //默认空实现，鼓组子类自己去重写
     }
 
-    // 音频回调热路径：逐采样点输出 [-1, 1] 附近浮点信号，严格禁止堆内存分配
     virtual float renderSample() = 0;
+    //每调一次吐出1个采样点，范围大概在-1到1之间，里面不能分配堆内存
     virtual void reset() = 0;
 };
 
-// 弦乐音色参数配置（供木吉他 / 电吉他 / 电贝斯三子类差异化建模）
 struct StringToneProfile {
-    float baseDecay = 0.996f;       // 正常拨弦衰减系数
-    float loopAlpha = 0.50f;        // Karplus-Strong 环路低通系数（越小越暗越闷）
-    float palmMuteDecay = 0.925f;   // 闷音衰减系数
-    float palmMuteAlpha = 0.18f;    // 闷音高频强阻尼
-    float letRingDecay = 0.9985f;   // 延音衰减系数
-    float bodyWarmth = 0.12f;       // 琴体共鸣低频补偿
-    float outputGain = 0.65f;       // 乐器级混音平衡增益
+//不同弦乐器的音色参数包，靠它把木吉他、电吉他、贝斯区分开
+    float baseDecay = 0.996f;
+    float loopAlpha = 0.50f;
+    //延迟环路里的低通系数，越小声音越暗越闷
+    float palmMuteDecay = 0.925f;
+    float palmMuteAlpha = 0.18f;
+    float letRingDecay = 0.9985f;
+    float bodyWarmth = 0.12f;
+    //琴体低频共鸣补偿
+    float outputGain = 0.65f;
 };
 
-// Karplus-Strong 拨弦物理建模基类（固定 8 复音池，零堆分配）
+////////////拨弦物理建模基类
+
 class KarplusStrongInstrument : public Instrument {
 public:
     KarplusStrongInstrument(uint32_t sampleRate, StringToneProfile profile);
@@ -59,7 +62,8 @@ public:
 
 protected:
     static constexpr size_t kMaxVoices = 8;
-    static constexpr size_t kMaxDelayLine = 2048; // 足以覆盖 44.1kHz 下 E1(41.2Hz) 贝斯最低音
+    static constexpr size_t kMaxDelayLine = 2048;
+    //定长数组，2048够44.1kHz下贝斯最低音E1(41.2Hz)用了
 
     struct Voice {
         bool active = false;
@@ -110,7 +114,8 @@ public:
     InstrumentKind kind() const override { return InstrumentKind::ElectricBass; }
 };
 
-// 真鼓 WAV 采样器（固定 16 复音池，零堆分配，支持闭镲 Choke 截断开镲）
+///////////////真鼓wav采样器
+
 class DrumKitInstrument final : public Instrument {
 public:
     explicit DrumKitInstrument(uint32_t sampleRate = 44100);
@@ -136,13 +141,14 @@ private:
 
     uint32_t sampleRate_ = 44100;
     std::array<std::vector<float>, kNumPieces> samples_{};
+    //构造的时候就把8个真鼓wav读进内存，播音时直接读数组
     std::array<DrumVoice, kMaxVoices> voices_{};
 
     static size_t pieceIndex(DrumPiece piece);
     void generateFallbackSample(DrumPiece piece, std::vector<float>& out);
 };
 
-// 简单工厂：按乐器枚举创建对应发声体
 std::unique_ptr<Instrument> createInstrument(InstrumentKind kind, uint32_t sampleRate = 44100);
+//按乐器枚举创建对应发声对象的工厂函数
 
-} // namespace tabgroove
+}

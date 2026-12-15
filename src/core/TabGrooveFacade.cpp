@@ -12,14 +12,15 @@ namespace tabgroove {
 
 struct TabGrooveFacade::Impl {
     mutable std::mutex mutex;
+
     SongModel workingSong;
     std::shared_ptr<const SongSnapshot> publishedSnapshot;
 
     CommandHistory history;
     std::function<void()> onSongChanged;
 
-    // Stage 4 实时音频混音引擎（含 miniaudio 后端、节拍器、单音即时试听与采样级播放头）
     AudioEngine audioEngine{44100};
+    //实时音频引擎，管播音、节拍器、单音试听和播放头
 
     Impl() {
         resetToDefaultProjectLocked();
@@ -28,6 +29,7 @@ struct TabGrooveFacade::Impl {
     std::shared_ptr<const SongSnapshot> publishLocked() {
         publishedSnapshot = std::make_shared<const SongSnapshot>(workingSong.buildSnapshot());
         return publishedSnapshot;
+        //每次改完谱子都重新打一份只读快照发出去，ui和音频线程读的时候不用加锁
     }
 
     void syncAudioAndNotify(const std::shared_ptr<const SongSnapshot>& snap) {
@@ -42,6 +44,7 @@ struct TabGrooveFacade::Impl {
         if (cb) {
             cb();
         }
+        //在锁外同步给音频引擎并通知ui重绘，防止回调里再调门面死锁
     }
 
     std::shared_ptr<const SongSnapshot> executeCommandLocked(std::unique_ptr<EditCommand> cmd) {
@@ -91,7 +94,8 @@ struct TabGrooveFacade::Impl {
             auto bass = std::make_unique<StringTrack>(InstrumentKind::ElectricBass, "Rock Bass", 4, 16);
             auto drums = std::make_unique<DrumTrack>("Studio Drum Kit", 4, 16);
 
-            const int roots[4] = {0, 3, 5, 3}; // E5 -> G5 -> A5 -> G5
+            const int roots[4] = {0, 3, 5, 3};
+            //四个小节的强力和弦根音走向：E5 -> G5 -> A5 -> G5
             for (int m = 0; m < 4; ++m) {
                 const int r = roots[m];
                 for (int beat = 0; beat < 4; ++beat) {
@@ -126,8 +130,8 @@ struct TabGrooveFacade::Impl {
             auto drums = std::make_unique<DrumTrack>("Jazz-Funk Drums", 4, 16);
 
             for (int m = 0; m < 4; ++m) {
-                // Am7 -> Cmaj7 arpeggio with LetRing
                 const int bassFret = (m % 2 == 0) ? 0 : 3;
+                //Am7到Cmaj7的分解和弦，配带延音和滑音
                 gtr->setNote(m, 0, 4, bassFret, 4, Articulation::LetRing);
                 gtr->setNote(m, 2, 3, 2, 4, Articulation::LetRing);
                 gtr->setNote(m, 4, 2, 0, 4, Articulation::LetRing);
@@ -154,14 +158,16 @@ struct TabGrooveFacade::Impl {
     }
 };
 
+//////////门面构造与基础查询
+
 TabGrooveFacade::TabGrooveFacade() : impl_(std::make_unique<Impl>()) {
-    // 默认启动直接加载 Demo 0 以便 UI 第一时间看到丰富谱面效果并同步至音频引擎
     std::shared_ptr<const SongSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         snap = impl_->populateDemoLocked(0);
     }
     impl_->audioEngine.updateSnapshot(snap);
+    //启动默认直接加载Demo 1，打开软件就能直接按播放试听
 }
 
 TabGrooveFacade::~TabGrooveFacade() = default;
@@ -180,6 +186,8 @@ bool TabGrooveFacade::canRedo() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->history.canRedo();
 }
+
+/////////////曲谱结构与音符编辑
 
 void TabGrooveFacade::setTitle(const std::string& utf8Title) {
     std::shared_ptr<const SongSnapshot> snap;
@@ -338,6 +346,8 @@ void TabGrooveFacade::clearDrumMeasure(int trackIdx, int measureIdx) {
     if (snap) impl_->syncAudioAndNotify(snap);
 }
 
+/////////混音参数和撤销重做
+
 void TabGrooveFacade::setTrackVolume(int trackIdx, float volume0To1) {
     std::shared_ptr<const SongSnapshot> snap;
     {
@@ -408,6 +418,8 @@ void TabGrooveFacade::redo() {
     if (snap) impl_->syncAudioAndNotify(snap);
 }
 
+////////////播放控制与单音试听
+
 void TabGrooveFacade::play() {
     impl_->audioEngine.play();
 }
@@ -455,6 +467,8 @@ void TabGrooveFacade::previewStringNote(int trackIdx, int stringIdx, int fret, A
 void TabGrooveFacade::previewDrumHit(DrumPiece piece, VelocityLevel vel) {
     impl_->audioEngine.previewDrumHit(piece, vel);
 }
+
+///////////////工程存取与导出
 
 void TabGrooveFacade::newProject() {
     impl_->audioEngine.stop();
@@ -516,4 +530,4 @@ void TabGrooveFacade::setOnSongChanged(std::function<void()> callback) {
     impl_->onSongChanged = std::move(callback);
 }
 
-} // namespace tabgroove
+}

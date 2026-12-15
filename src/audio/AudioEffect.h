@@ -8,8 +8,8 @@
 
 namespace tabgroove {
 
-// 效果器抽象基类：所有数字音频效果器统一通过 processSample() 接入音轨效果链
 class AudioEffect {
+//效果器基类，所有效果器都走processSample处理单个采样点
 public:
     virtual ~AudioEffect() = default;
 
@@ -17,15 +17,16 @@ public:
     void setEnabled(bool enabled) { enabled_ = enabled; }
 
     virtual EffectKind kind() const = 0;
-    // 音频回调热路径：严格禁止堆内存分配
     virtual float processSample(float input) = 0;
+    //在音频回调里跑的，不能在这里面分配堆内存
     virtual void reset() = 0;
 
 private:
     bool enabled_ = false;
 };
 
-// 1. 过载失真效果器（非对称电子管软削波 + 4x12 吉他箱体高频滚降）
+/////////过载失真
+
 class OverdriveEffect final : public AudioEffect {
 public:
     explicit OverdriveEffect(uint32_t sampleRate = 44100);
@@ -40,7 +41,8 @@ private:
     float cabLpAlpha_ = 0.45f;
 };
 
-// 2. 反馈延迟效果器（250ms 固定环状缓冲区，运行期零堆分配）
+////////////反馈延迟
+
 class DelayEffect final : public AudioEffect {
 public:
     explicit DelayEffect(uint32_t sampleRate = 44100, float delayMs = 250.0f,
@@ -51,12 +53,14 @@ public:
 
 private:
     std::vector<float> buffer_;
+    //构造的时候就分配好固定大小的环形缓冲
     size_t writeIndex_ = 0;
     float feedback_ = 0.32f;
     float wetMix_ = 0.28f;
 };
 
-// 3. 一阶低通温暖滤波器（约 1800Hz 截止）
+////////低通滤波
+
 class LowPassEffect final : public AudioEffect {
 public:
     explicit LowPassEffect(uint32_t sampleRate = 44100, float cutoffHz = 1800.0f);
@@ -69,7 +73,7 @@ private:
     float state_ = 0.0f;
 };
 
-// 为单条音轨创建标准 3 级效果链（Overdrive -> Delay -> LowPass）
 std::vector<std::unique_ptr<AudioEffect>> createDefaultEffectChain(uint32_t sampleRate = 44100);
+//按过载、延迟、低通的顺序给单条音轨配好效果链
 
-} // namespace tabgroove
+}

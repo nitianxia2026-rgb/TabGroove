@@ -89,6 +89,7 @@ public:
     bool clearNote(int measureIdx, int slotIdx, int stringIdx);
     StringNoteData noteAt(int measureIdx, int slotIdx, int stringIdx) const;
     std::vector<StringNoteData> stringRow(int measureIdx, int stringIdx) const;
+
     void restoreStringRow(int measureIdx, int stringIdx, const std::vector<StringNoteData>& row);
 
 private:
@@ -132,7 +133,7 @@ std::unique_ptr<Track> createTrack(InstrumentKind kind,
                                    int measureCount,
                                    int slotsPerBar);
 
-// 歌曲领域模型：组合管理多条多态音轨，并负责生成对外只读快照
+// 歌曲模型
 struct SongModel {
     std::string title = "Untitled";
     int bpm = 120;
@@ -146,4 +147,4 @@ struct SongModel {
     SongModel clone() const;
 };
 
-} // namespace tabgroove
+} 
